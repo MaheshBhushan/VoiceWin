@@ -148,7 +148,8 @@ impl Orchestrator {
         let mut capture = self.start_capture(true, "Recording (connecting)...").await?;
 
         // Record while the socket opens, so the first words are kept.
-        let path = deepgram::stream_path(&self.settings.deepgram_model, &self.settings.language);
+        let s = &self.settings;
+        let path = deepgram::stream_path(&s.deepgram_model, &s.language, &s.deepgram_keyterms);
         let url = self.endpoints.deepgram_ws.clone() + &path;
         let connecting = Stream::connect(&url, &key);
         tokio::pin!(connecting);
@@ -285,7 +286,8 @@ impl Orchestrator {
                 let (s, e) = (&settings, &endpoints);
                 match (s.transcription_provider.as_str(), s.deepgram_key(), s.groq_key()) {
                     (DEEPGRAM, Some(key), _) => {
-                        deepgram::transcribe(&e.deepgram, key, &s.deepgram_model, &s.language, &wav)
+                        let (model, keyterms) = (&s.deepgram_model, &s.deepgram_keyterms);
+                        deepgram::transcribe(&e.deepgram, key, model, &s.language, keyterms, &wav)
                     }
                     (_, _, Some(key)) => groq::transcribe(&e.groq, key, &s.groq_model, &s.language, &wav),
                     _ => Err("No valid API key for selected provider".into()),

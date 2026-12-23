@@ -11,6 +11,7 @@ use eframe::egui::{
     Sense, Stroke, TextEdit, Ui, ViewportBuilder, ViewportCommand, Visuals, vec2,
 };
 
+use crate::deepgram::MAX_KEYTERMS;
 use crate::keys::{self, Recorder};
 use crate::platform::{self, Keyboards};
 use crate::settings::{DEEPGRAM, Settings};
@@ -111,6 +112,8 @@ struct Window {
     settings: Settings,
     groq_key: String,
     deepgram_key: String,
+    /// One per line.
+    keyterms: String,
     silence_timeout: String,
     devices: Vec<String>,
     /// Lines from the main process.
@@ -145,6 +148,7 @@ impl Window {
         Self {
             groq_key: settings.groq_api_key.clone().unwrap_or_default(),
             deepgram_key: settings.deepgram_api_key.clone().unwrap_or_default(),
+            keyterms: settings.deepgram_keyterms.join("\n"),
             silence_timeout: settings.vad_streaming_silence_timeout_seconds.to_string(),
             settings,
             devices: platform::input_devices(),
@@ -213,11 +217,16 @@ impl Window {
             .trim()
             .parse()
             .map_err(|_| "Invalid silence timeout (must be a non-negative number)")?;
+        let keyterms = parse_keyterms(&self.keyterms);
+        if keyterms.len() > MAX_KEYTERMS {
+            return Err(format!("Too many custom words: {} (the limit is {MAX_KEYTERMS})", keyterms.len()));
+        }
         if s.transcription_provider == DEEPGRAM && s.deepgram_model.starts_with("flux-") {
             return Err("Flux requires Deepgram Streaming. Select Streaming or choose Nova-3 for batch.".into());
         }
         s.groq_api_key = Some(self.groq_key.trim().into());
         s.deepgram_api_key = Some(self.deepgram_key.trim().into());
+        s.deepgram_keyterms = keyterms;
         s.save().map_err(|e| format!("Error: cannot save the settings: {e}"))?;
         println!("reload");
         platform::set_autostart(s.start_with_windows)
@@ -267,6 +276,11 @@ impl Window {
         choose(ui, "groq-model", &mut s.groq_model, GROQ_MODELS);
         section(ui, "Deepgram Model");
         choose(ui, "deepgram-model", &mut s.deepgram_model, DEEPGRAM_MODELS);
+        section(ui, "Custom Words");
+        ui.label("Names and terms that Deepgram should recognise, one per line");
+        ScrollArea::vertical().id_salt("keyterms").max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
+            ui.add(TextEdit::multiline(&mut self.keyterms).desired_width(f32::INFINITY).desired_rows(6));
+        });
 
         section(ui, "Hotkey");
         self.hotkey_row(ui);
@@ -358,6 +372,17 @@ impl eframe::App for Window {
             });
         });
     }
+}
+
+/// Also splits at commas: Deepgram would take "a, b" as one term and ignore it silently.
+fn parse_keyterms(text: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for term in text.split(['\n', ',']).map(str::trim).filter(|term| !term.is_empty()) {
+        if !terms.iter().any(|known| known == term) {
+            terms.push(term.into());
+        }
+    }
+    terms
 }
 
 fn section(ui: &mut Ui, title: &str) {

@@ -18,24 +18,35 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 1024 * 1024;
 
-pub fn stream_path(model: &str, language: &str) -> String {
-    let (model_q, language_q) = (encode(model), encode(language));
+/// Deepgram accepts at most 100 keyterms, and 500 tokens in total.
+pub const MAX_KEYTERMS: usize = 100;
+
+pub fn stream_path(model: &str, language: &str, keyterms: &[String]) -> String {
+    let (model_q, language_q, keyterms_q) = (encode(model), encode(language), keyterm_query(keyterms));
     if model.starts_with("flux-") {
         let hint = if model == "flux-general-multi" && language != "multi" {
             format!("&language_hint={language_q}")
         } else {
             String::new()
         };
-        return format!("/v2/listen?model={model_q}&encoding=linear16&sample_rate=16000&eot_timeout_ms=1000{hint}");
+        return format!(
+            "/v2/listen?model={model_q}&encoding=linear16&sample_rate=16000&eot_timeout_ms=1000{hint}{keyterms_q}"
+        );
     }
     format!(
         "/v1/listen?model={model_q}&language={language_q}&encoding=linear16&sample_rate=16000&channels=1\
-         &punctuate=true&smart_format=true&endpointing=300&interim_results=true&vad_events=true&utterance_end_ms=1000"
+         &punctuate=true&smart_format=true&endpointing=300&interim_results=true&vad_events=true&utterance_end_ms=1000\
+         {keyterms_q}"
     )
 }
 
-pub fn batch_path(model: &str, language: &str) -> String {
-    format!("/v1/listen?model={}&language={}&punctuate=true&smart_format=true", encode(model), encode(language))
+pub fn batch_path(model: &str, language: &str, keyterms: &[String]) -> String {
+    let (model, language, keyterms) = (encode(model), encode(language), keyterm_query(keyterms));
+    format!("/v1/listen?model={model}&language={language}&punctuate=true&smart_format=true{keyterms}")
+}
+
+fn keyterm_query(keyterms: &[String]) -> String {
+    keyterms.iter().map(|term| format!("&keyterm={}", encode(term))).collect()
 }
 
 fn encode(s: &str) -> String {
@@ -195,7 +206,11 @@ impl Stream {
         match timeout(CONNECT_TIMEOUT, connecting).await {
             Ok(Ok((socket, _))) => Ok(Self { socket }),
             Ok(Err(tungstenite::Error::Http(response))) => {
-                Err(format!("Connection failed: Deepgram answered {}", response.status()))
+                let reason = response.headers().get("dg-error").and_then(|reason| reason.to_str().ok());
+                Err(match reason {
+                    Some(reason) => format!("Connection failed: {reason}"),
+                    None => format!("Connection failed: Deepgram answered {}", response.status()),
+                })
             }
             Ok(Err(e)) => Err(format!("Connection failed: {e}")),
             Err(_) => Err("Connection timed out".into()),
@@ -252,7 +267,14 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// Transcribes a WAV recording. Blocks.
-pub fn transcribe(base: &str, key: &str, model: &str, language: &str, wav: &[u8]) -> Result<String, String> {
+pub fn transcribe(
+    base: &str,
+    key: &str,
+    model: &str,
+    language: &str,
+    keyterms: &[String],
+    wav: &[u8],
+) -> Result<String, String> {
     #[derive(Deserialize)]
     struct Response {
         results: Results,
@@ -269,7 +291,7 @@ pub fn transcribe(base: &str, key: &str, model: &str, language: &str, wav: &[u8]
     if model.starts_with("flux-") {
         return Err("Flux requires Deepgram Streaming; choose Nova-3 for batch.".into());
     }
-    let request = crate::groq::post(&format!("{base}{}", batch_path(model, language)))
+    let request = crate::groq::post(&format!("{base}{}", batch_path(model, language, keyterms)))
         .header("Authorization", format!("Token {key}"))
         .header("Content-Type", "audio/wav");
     let response: Response = crate::groq::read(request.send(wav))?;
@@ -340,11 +362,23 @@ mod tests {
 
     #[test]
     fn urls_match_the_model() {
-        let flux = stream_path("flux-general-multi", "multi");
+        let flux = stream_path("flux-general-multi", "multi", &[]);
         assert!(flux.starts_with("/v2/listen?") && !flux.contains("language") && !flux.contains("smart_format"));
-        assert!(stream_path("flux-general-multi", "de").contains("language_hint=de"));
-        assert!(!stream_path("flux-general-en", "en").contains("language_hint"));
-        assert!(stream_path("nova-3", "multi").starts_with("/v1/listen?"));
-        assert!(batch_path("a&b", "en").contains("model=a%26b"));
+        assert!(stream_path("flux-general-multi", "de", &[]).contains("language_hint=de"));
+        assert!(!stream_path("flux-general-en", "en", &[]).contains("language_hint"));
+        assert!(stream_path("nova-3", "multi", &[]).starts_with("/v1/listen?"));
+        assert!(batch_path("a&b", "en", &[]).contains("model=a%26b"));
+    }
+
+    #[test]
+    fn every_url_repeats_the_keyterm_parameter() {
+        let terms = ["Claude Code".to_string(), "C&A".into()];
+        for path in [
+            stream_path("flux-general-en", "en", &terms),
+            stream_path("nova-3", "en", &terms),
+            batch_path("nova-3", "en", &terms),
+        ] {
+            assert!(path.ends_with("&keyterm=Claude%20Code&keyterm=C%26A"), "{path}");
+        }
     }
 }
