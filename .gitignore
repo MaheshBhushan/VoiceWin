@@ -1,71 +1,11 @@
-# .NET
-bin/
-obj/
-*.dll
-*.exe
-*.pdb
-*.cache
-*.user
-*.suo
-*.userosscache
-*.sln.docstates
+/target/
+/publish/
 
-# Visual Studio
-.vs/
-*.vsidx
-*.lock.json
+# Settings contain API keys
+**/settings.json
 
-# Rider
-.idea/
-
-# Build results
-[Dd]ebug/
-[Rr]elease/
-x64/
-x86/
-[Aa][Rr][Mm]/
-[Aa][Rr][Mm]64/
-bld/
-[Bb]in/
-[Oo]bj/
-[Ll]og/
-[Ll]ogs/
-
-# NuGet
-*.nupkg
-*.snupkg
-.nuget/
-packages/
-
-# User-specific files
-*.rsuser
-*.suo
-*.user
-*.userosscache
-*.sln.docstates
-*.userprefs
-mono_crash.*
-
-# Test results
-[Tt]est[Rr]esult*/
-[Bb]uild[Ll]og.*
-*.trx
-*.coverage
-*.coveragexml
-
-# Publish
-publish/
-
-# Windows
+# Operating system files
 Thumbs.db
-ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
-
-# macOS
 .DS_Store
-.AppleDouble
-.LSOverride
-
-# Application settings (contains API keys)
-**/settings.json

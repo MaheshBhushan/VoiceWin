@@ -1,199 +1,42 @@
-# AGENTS.md - VoiceWin
+# VoiceWin
 
-Guidelines for AI agents working on this WPF speech-to-text application.
+Speech-to-text dictation in the tray, for Linux and Windows.
 
-## Build Commands
+## Commands
 
 ```bash
-# Restore + Build (Debug)
-dotnet restore && dotnet build src/VoiceWin -c Debug
-
-# Release build
-dotnet build src/VoiceWin -c Release
-
-# Self-contained single-file EXE (~560MB with ONNX/CUDA, no .NET runtime required)
-dotnet publish src/VoiceWin -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+cargo test                    # local fakes only: no microphone, clipboard, keys or network
+cargo clippy --all-targets
+./install-linux.sh            # release build, installed to ~/.local
 ```
 
-**No test framework configured.** Validate changes manually:
-1. Build: `dotnet build src/VoiceWin -c Debug`
-2. Run: `src/VoiceWin/bin/Debug/net8.0-windows/VoiceWin.exe`
-3. Configure API keys, test recording with Right Alt key
+`cargo-zigbuild` with `--target x86_64-pc-windows-gnu` builds the Windows version on Linux.
 
-## Project Structure
+## Layout
 
-```
-src/VoiceWin/
-├── Assets/           # EmbeddedResource (icons, sounds)
-├── Models/           # Data classes (AppSettings, TranscriptionResult)
-├── Services/         # Business logic (one service per concern)
-├── Views/            # WPF windows (XAML + code-behind)
-├── App.xaml          # Application entry point
-└── VoiceWin.csproj   # .NET 8.0 Windows WPF project
-```
+| Path | Contents |
+|---|---|
+| `src/main.rs` | Process setup; routes actions between tray, sessions, overlay and settings window |
+| `src/orchestrator.rs` | One recording session from hotkey to paste, and its end-to-end tests |
+| `src/deepgram.rs`, `src/groq.rs` | API clients |
+| `src/hotkey.rs` | Hold, toggle and hybrid state machine |
+| `src/overlay.rs` | Overlay thread and software rendering |
+| `src/settings_window.rs` | Settings window (egui) |
+| `src/platform/{linux,windows}/` | Capture, paste, sounds, tray, hotkey listener, overlay window |
 
-## Code Style
+Both platform modules export the same names. Code outside `src/platform` must not depend on the operating system.
 
-### Naming Conventions
-| Type | Convention | Example |
-|------|------------|---------|
-| Classes, methods, properties, events | PascalCase | `TranscriptionOrchestrator` |
-| Local variables, parameters | camelCase | `audioData` |
-| Private fields | _camelCase | `_isProcessing` |
-| Async methods | Async suffix | `TranscribeAsync` |
-| Event handlers | On prefix | `OnHotkeyPressed` |
+## Design
 
-### File Organization
-- One class per file (except private nested DTOs)
-- Filename = classname
-- Namespace = folder path (`VoiceWin.Services`)
+- The main process runs one single-threaded tokio runtime. A session is one async function, so its state lives in local variables and needs no locks.
+- Only blocking work gets its own thread: the key listener, the overlay, HTTP requests, and the Windows message loop, microphone and paste queue.
+- The settings window is a child process (`--settings-window`), so the GUI toolkit uses no memory while the window is closed. Status lines go to its standard input; it prints `reload` after saving.
+- Futures in `select!` branches must be cancel-safe: `Capture::read`, `Stream::next` and `Orchestrator::next_gesture`.
 
-### Imports (using statements)
-```csharp
-// Order: System → Third-party → Project
-using System.Net.WebSockets;
-using NAudio.Wave;
-using VoiceWin.Models;
-```
-Implicit usings enabled (`<ImplicitUsings>enable</ImplicitUsings>`)—only add explicit when needed.
+## Rules that are easy to break
 
-### Types & Nullability
-- Nullable reference types enabled (`<Nullable>enable</Nullable>`)
-- Use `?` for nullable types: `string? apiKey`
-- **NEVER** use `!` null-forgiving operator without justification
-- **NEVER** use `dynamic` or `object` when concrete types are known
-- Prefer concrete types over `var` when type isn't obvious
-
-### Error Handling
-- Wrap external API calls in try-catch
-- Emit errors via `ErrorOccurred` or `StatusChanged` events—don't swallow silently
-- Empty catch blocks acceptable ONLY for fire-and-forget operations (audio playback)
-- Return early on failure states, don't nest deeply
-
-## Architecture Patterns
-
-### Service Pattern (Single Responsibility)
-| Service | Responsibility |
-|---------|----------------|
-| `AudioRecordingService` | Microphone capture via NAudio |
-| `GroqTranscriptionService` | Groq Whisper API (batch) |
-| `DeepgramTranscriptionService` | Deepgram batch API |
-| `DeepgramStreamingService` | Deepgram WebSocket streaming |
-| `VadService` | Silero VAD for silence detection |
-| `TextPasteService` | Clipboard operations (STA thread) |
-| `SoundService` | Audio feedback playback |
-| `SettingsService` | JSON persistence to %APPDATA% |
-| `GlobalHotkeyService` | Win32 hotkey registration |
-| `GroqLlmService` | AI text enhancement |
-| `TrayIconService` | System tray icon generation |
-
-### Orchestrator Pattern
-`TranscriptionOrchestrator` wires services together. All cross-service coordination happens here.
-
-### Event-Driven Communication
-```csharp
-public event EventHandler? RecordingStarted;
-public event EventHandler? RecordingStopped;
-public event EventHandler<string>? StatusChanged;
-public event EventHandler<float>? AudioLevelChanged;
-public event EventHandler<bool>? SpeechDetected;
-public event EventHandler<TranscriptionResult>? TranscriptionCompleted;
-```
-
-## Critical Implementation Details
-
-### 1. Clipboard = STA Thread Required
-```csharp
-var thread = new Thread(WorkerMethod);
-thread.SetApartmentState(ApartmentState.STA);
-thread.Start();
-```
-
-### 2. Streaming Paste Order
-Use `BlockingCollection<string>` with single consumer thread to maintain order.
-
-### 3. Embedded Resources (Single-File EXE)
-Assets must be `EmbeddedResource`, not `Content`:
-```xml
-<EmbeddedResource Include="Assets\sound_start.mp3" />
-```
-Load with:
-```csharp
-Assembly.GetExecutingAssembly().GetManifestResourceStream("VoiceWin.Assets.sound_start.mp3");
-```
-
-### 4. NAudio Seekable Stream
-Copy embedded resource to MemoryStream first:
-```csharp
-using var memoryStream = new MemoryStream();
-stream.CopyTo(memoryStream);
-memoryStream.Position = 0;
-using var audioFile = new Mp3FileReader(memoryStream);
-```
-
-### 5. WebSocket Best Practices
-- Set `KeepAliveInterval` for long connections
-- Use `CancellationTokenSource` with timeout
-- Send `{"type":"CloseStream"}` before closing
-- Handle `OperationCanceledException` and `WebSocketException` explicitly
-
-### 6. UI Thread Access
-```csharp
-Dispatcher.BeginInvoke(() => { /* UI update */ });
-```
-
-### 7. Async Void Pitfalls
-- Avoid `async void` except for event handlers
-- Use flags (`_isAutoStopping`) to prevent duplicate async operations
-- Wrap in try-catch since exceptions won't propagate
-
-## Settings
-
-Stored at: `%APPDATA%\VoiceWin\settings.json`
-
-| Setting | Type | Default |
-|---------|------|---------|
-| `TranscriptionProvider` | string | `"groq"` |
-| `HotkeyMode` | string | `"hold"` |
-| `HotkeyVirtualKey` | int | `165` (Right Alt) |
-| `Language` | string | `"multi"` (auto-detect) |
-| `VadEnabled` | bool | `true` |
-| `VadThreshold` | float | `0.5` |
-| `VadStreamingSilenceTimeoutSeconds` | int | `60` |
-| `AiEnhancementEnabled` | bool | `false` |
-| `OverlayPosition` | string | `"bottom"` |
-
-## Dependencies
-
-| Package | Purpose |
-|---------|---------|
-| NAudio 2.2.1 | Audio recording/playback |
-| Deepgram 6.6.1 | SDK types (raw WebSocket for streaming) |
-| SileroVad 1.3.0 | Voice activity detection (ONNX) |
-| Hardcodet.NotifyIcon.Wpf 2.0.1 | System tray icon |
-| InputSimulatorPlus 1.0.7 | Keyboard simulation (Ctrl+V) |
-| System.Text.Json 9.0.0 | JSON serialization |
-
-## Common Pitfalls
-
-1. **Clipboard in background threads** → Use Win32 API directly, not WPF Clipboard
-2. **Clipboard unavailable** → Retry with backoff (10 attempts, 30ms delay)
-3. **WebSocket blocking** → Always use async with cancellation tokens
-4. **Undisposed services** → Implement IDisposable, unsubscribe events
-5. **Assets in single-file** → Use EmbeddedResource, not Content
-6. **Streaming auto-stop crash** → Use flag to prevent multiple auto-stop attempts
-7. **Large EXE size** → ONNX Runtime CUDA libraries add ~400MB
-
-## Hotkey Modes
-
-| Mode | Behavior | Best For |
-|------|----------|----------|
-| Hold | Hold to record, release to stop | Batch transcription |
-| Toggle | Tap to start, tap again to stop | Streaming mode |
-| Hybrid | Hold ≥250ms = hold mode, quick tap = toggle | Mixed usage |
-
-## Version Info
-
-- .NET 8.0 Windows (WPF)
-- Target: Windows 10/11 x64
-- Current: v1.3.1
+- Paste only confirmed text. Flux can revise `EagerEndOfTurn`, and sends no `EndOfTurn` for the turn that is open at `CloseStream`.
+- Never type the paste shortcut before the clipboard is verified. It would paste old text.
+- Keep the JSON names in `settings.json`; existing installations use them. Hotkeys are Windows virtual-key codes on every platform.
+- `parecord` needs `--latency-msec`; its default delays the first audio by about 2 s.
+- In hold mode a modifier used as the hotkey is still down while live phrases are pasted. Toggle mode avoids that.

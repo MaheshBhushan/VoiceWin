@@ -1,0 +1,719 @@
+//! Runs dictation sessions: hotkey, microphone, transcription, paste.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+
+use crate::audio;
+use crate::deepgram::{self, Stream, Transcript, Update};
+use crate::groq;
+use crate::hotkey::{Gesture, Machine, Target};
+use crate::platform::{Capture, Paster, Sounds};
+use crate::settings::{DEEPGRAM, STREAMING, Settings};
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Idle microphone noise peaks near 60; speech peaks in the thousands.
+const SILENT_PEAK: u16 = 300;
+const SPEECH_LEVEL: f32 = 0.05;
+const NO_AUDIO: &str = "No audio captured - check your microphone input device";
+
+#[derive(Debug)]
+pub enum Command {
+    /// The hotkey went down or up.
+    Key {
+        down: bool,
+        at: Instant,
+    },
+    /// Tray click or `voicewin --toggle`.
+    Toggle,
+    /// The settings file changed.
+    Reload,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Idle,
+    Recording,
+    Processing,
+}
+
+/// Progress for the overlay, the tray icon and the settings window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A recording begins; `live` marks a streaming session.
+    Started {
+        live: bool,
+    },
+    Status(Phase, String),
+    /// A message that does not change the phase.
+    Note(String),
+    Transcript(String),
+    Level(f32),
+    /// Batch recordings only: whether the user is speaking right now.
+    Speaking(bool),
+}
+
+pub type Events = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub struct Endpoints {
+    pub deepgram_ws: String,
+    pub deepgram: String,
+    pub groq: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            deepgram_ws: "wss://api.deepgram.com".into(),
+            deepgram: "https://api.deepgram.com".into(),
+            groq: "https://api.groq.com".into(),
+        }
+    }
+}
+
+pub struct Orchestrator {
+    settings: Settings,
+    load_settings: fn() -> Settings,
+    target: Arc<Target>,
+    machine: Machine,
+    commands: UnboundedReceiver<Command>,
+    events: Events,
+    paster: Paster,
+    sounds: Sounds,
+    endpoints: Arc<Endpoints>,
+    quit: bool,
+}
+
+impl Orchestrator {
+    pub fn new(
+        settings: Settings,
+        load_settings: fn() -> Settings,
+        target: Arc<Target>,
+        commands: UnboundedReceiver<Command>,
+        events: Events,
+        paster: Paster,
+        endpoints: Endpoints,
+    ) -> Self {
+        target.set(settings.hotkey_virtual_key, settings.hotkey_modifiers);
+        Self {
+            machine: Machine::new(&settings.hotkey_mode),
+            settings,
+            load_settings,
+            target,
+            commands,
+            events,
+            paster,
+            sounds: Sounds::new(),
+            endpoints: Arc::new(endpoints),
+            quit: false,
+        }
+    }
+
+    /// Runs until `Command::Quit`, then finishes any paste in progress.
+    pub async fn run(mut self) {
+        while !self.quit {
+            if self.next_gesture().await == Some(Gesture::Start) {
+                let outcome = self.session().await;
+                self.machine.reset();
+                let text = outcome.unwrap_or_else(|error| {
+                    eprintln!("session failed: {error}");
+                    error
+                });
+                self.status(Phase::Idle, text);
+            }
+        }
+        self.paster.flush().await;
+    }
+
+    /// Runs one recording and returns the closing status, `Err` for failures.
+    async fn session(&mut self) -> Result<String, String> {
+        let s = &self.settings;
+        match (s.transcription_provider.as_str(), s.deepgram_key(), s.groq_key()) {
+            (_, None, None) => Err("No API key configured".into()),
+            (STREAMING, Some(key), _) => {
+                let key = key.to_owned();
+                self.streaming_session(key).await
+            }
+            _ => self.batch_session().await,
+        }
+    }
+
+    async fn streaming_session(&mut self, key: String) -> Result<String, String> {
+        let started = Instant::now();
+        let mut capture = self.start_capture(true, "Recording (connecting)...").await?;
+
+        // Record while the socket opens, so the first words are kept.
+        let path = deepgram::stream_path(&self.settings.deepgram_model, &self.settings.language);
+        let url = self.endpoints.deepgram_ws.clone() + &path;
+        let connecting = Stream::connect(&url, &key);
+        tokio::pin!(connecting);
+        let mut buffered: Vec<Bytes> = Vec::new();
+        let mut recording = true;
+        let connected = loop {
+            tokio::select! {
+                result = &mut connecting => break result,
+                chunk = capture.read(), if recording => match chunk {
+                    Some(chunk) => {
+                        self.emit_level(&chunk);
+                        buffered.push(chunk);
+                    }
+                    None => recording = false,
+                },
+                gesture = self.next_gesture(), if recording => if gesture == Some(Gesture::Stop) || self.quit {
+                    recording = false;
+                    self.stop_capture(&mut capture, |chunk| buffered.push(chunk)).await;
+                },
+            }
+        };
+        let mut stream = match connected {
+            Ok(stream) => stream,
+            Err(e) => {
+                if recording {
+                    self.stop_capture(&mut capture, drop).await;
+                }
+                return Err(e);
+            }
+        };
+        let buffered_ms = buffered.iter().map(Bytes::len).sum::<usize>() / audio::BYTES_PER_MS;
+        eprintln!("connected in {}ms, sending {buffered_ms}ms of buffered audio", started.elapsed().as_millis());
+        let mut heard_audio = !buffered.is_empty();
+        let mut transcript = Transcript::default();
+        let mut failure = send_all(&mut stream, buffered).await.err();
+        let mut silent = false;
+        if recording {
+            self.status(Phase::Recording, "Recording (streaming)...");
+            let silence_limit = match self.settings.vad_streaming_silence_timeout_seconds {
+                0 => None,
+                seconds => Some(Duration::from_secs(seconds)),
+            };
+            let mut last_speech = started;
+            while failure.is_none() {
+                tokio::select! {
+                    chunk = capture.read() => {
+                        let Some(chunk) = chunk else { break };
+                        heard_audio = true;
+                        self.emit_level(&chunk);
+                        failure = stream.send(chunk).await.err();
+                        silent = silence_limit.is_some_and(|limit| last_speech.elapsed() >= limit);
+                        if silent {
+                            break;
+                        }
+                    }
+                    message = stream.next() => match message {
+                        Some(Ok(json)) => if self.apply(transcript.apply(&json)) {
+                            last_speech = Instant::now();
+                        },
+                        Some(Err(e)) => failure = Some(e),
+                        None => failure = Some("Deepgram closed the connection".into()),
+                    },
+                    gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit { break },
+                }
+            }
+            let mut tail = Vec::new();
+            self.stop_capture(&mut capture, |chunk| tail.push(chunk)).await;
+            if failure.is_none() {
+                failure = send_all(&mut stream, tail).await.err();
+            }
+        }
+
+        self.status(Phase::Processing, "Finalizing...");
+        if failure.is_none() {
+            let events = self.events.clone();
+            let paster = self.paster.clone();
+            let finishing = async {
+                stream.finish().await?;
+                while let Some(message) = stream.next().await {
+                    apply(&events, &paster, transcript.apply(&message?));
+                }
+                Ok(())
+            };
+            failure = match self.while_busy(timeout(CLOSE_TIMEOUT, finishing)).await {
+                Ok(result) => result.err(),
+                Err(_) => Some("Close failed: timed out".into()),
+            };
+        }
+        self.apply(transcript.finish());
+        let paster = self.paster.clone();
+        let paste_error = self.while_busy(async move { paster.flush().await }).await;
+        match failure.or(paste_error) {
+            Some(error) => Err(error),
+            None if !heard_audio => Err(NO_AUDIO.into()),
+            None if silent => Ok("Auto-stopped (silence timeout)".into()),
+            None => Ok(format!("Streamed in {}ms", started.elapsed().as_millis())),
+        }
+    }
+
+    async fn batch_session(&mut self) -> Result<String, String> {
+        let mut capture = self.start_capture(false, "Recording...").await?;
+        let mut wav = vec![0; audio::WAV_HEADER];
+        let mut speaking = None;
+        loop {
+            tokio::select! {
+                chunk = capture.read() => {
+                    let Some(chunk) = chunk else { break };
+                    let now = self.emit_level(&chunk) > SPEECH_LEVEL;
+                    if speaking.replace(now) != Some(now) {
+                        (self.events)(Event::Speaking(now));
+                    }
+                    wav.extend_from_slice(&chunk);
+                }
+                gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit { break },
+            }
+        }
+        self.status(Phase::Processing, "Processing...");
+        self.stop_capture(&mut capture, |chunk| wav.extend_from_slice(&chunk)).await;
+        audio::write_wav_header(&mut wav);
+
+        if wav.len() < 1000 {
+            return Ok("Recording too short".into());
+        }
+        let peak = audio::peak(&wav[audio::WAV_HEADER..]);
+        eprintln!("transcribing {} bytes, peak amplitude {peak}", wav.len());
+        if peak < SILENT_PEAK {
+            return Err(NO_AUDIO.into());
+        }
+
+        let started = Instant::now();
+        let (settings, endpoints) = (self.settings.clone(), self.endpoints.clone());
+        let mut text = self
+            .blocking(move || {
+                let (s, e) = (&settings, &endpoints);
+                match (s.transcription_provider.as_str(), s.deepgram_key(), s.groq_key()) {
+                    (DEEPGRAM, Some(key), _) => {
+                        deepgram::transcribe(&e.deepgram, key, &s.deepgram_model, &s.language, &wav)
+                    }
+                    (_, _, Some(key)) => groq::transcribe(&e.groq, key, &s.groq_model, &s.language, &wav),
+                    _ => Err("No valid API key for selected provider".into()),
+                }
+            })
+            .await?;
+        (self.events)(Event::Transcript(text.clone()));
+        if text.is_empty() {
+            return Ok("No speech detected".into());
+        }
+
+        if self.settings.ai_enhancement_enabled
+            && let Some(key) = self.settings.groq_key().map(str::to_owned)
+        {
+            self.status(Phase::Processing, "Enhancing...");
+            let (s, endpoints, original) = (self.settings.clone(), self.endpoints.clone(), text.clone());
+            let enhanced = self
+                .blocking(move || {
+                    groq::enhance(&endpoints.groq, &key, &s.ai_enhancement_model, &s.ai_enhancement_prompt, &original)
+                })
+                .await;
+            match enhanced {
+                Ok(enhanced) if !enhanced.is_empty() => text = enhanced + " ",
+                Ok(_) => {}
+                Err(e) => eprintln!("enhancement failed, pasting the original transcript: {e}"),
+            }
+        }
+        let elapsed = started.elapsed().as_millis();
+        self.paster.paste(text);
+        let paster = self.paster.clone();
+        match self.while_busy(async move { paster.flush().await }).await {
+            Some(error) => Err(error),
+            None => Ok(format!("Transcribed in {elapsed}ms")),
+        }
+    }
+
+    async fn start_capture(&self, live: bool, status: &str) -> Result<Capture, String> {
+        self.status(Phase::Recording, status);
+        let capture = Capture::start(self.settings.input_device_number)
+            .await
+            .map_err(|e| format!("Error: cannot record from the microphone: {e}"))?;
+        (self.events)(Event::Started { live });
+        if self.settings.play_sound_feedback {
+            self.sounds.start();
+        }
+        Ok(capture)
+    }
+
+    /// Stops recording and hands over the audio still in the pipe.
+    async fn stop_capture(&self, capture: &mut Capture, mut chunk: impl FnMut(Bytes)) {
+        capture.stop();
+        while let Some(rest) = capture.read().await {
+            chunk(rest);
+        }
+        if self.settings.play_sound_feedback {
+            self.sounds.stop();
+        }
+    }
+
+    /// Waits for the next command and applies it. Cancel-safe.
+    async fn next_gesture(&mut self) -> Option<Gesture> {
+        match self.commands.recv().await {
+            Some(Command::Key { down, at }) => self.machine.key(down, at),
+            Some(Command::Toggle) => self.machine.toggle(),
+            Some(Command::Reload) => {
+                self.settings = (self.load_settings)();
+                self.target.set(self.settings.hotkey_virtual_key, self.settings.hotkey_modifiers);
+                self.machine.set_mode(&self.settings.hotkey_mode);
+                self.paster.set_shortcut(&self.settings.linux_paste_shortcut);
+                None
+            }
+            Some(Command::Quit) | None => {
+                self.quit = true;
+                None
+            }
+        }
+    }
+
+    /// Drives `work` to completion while turning away new recordings.
+    async fn while_busy<T>(&mut self, work: impl Future<Output = T>) -> T {
+        self.machine.reset();
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => return result,
+                gesture = self.next_gesture(), if !self.quit => if gesture == Some(Gesture::Start) {
+                    self.machine.reset();
+                    (self.events)(Event::Note("Busy, please wait...".into()));
+                },
+            }
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let task = tokio::task::spawn_blocking(work);
+        self.while_busy(task).await.unwrap_or_else(|e| Err(format!("Error: {e}")))
+    }
+
+    fn apply(&self, update: Update) -> bool {
+        apply(&self.events, &self.paster, update)
+    }
+
+    fn emit_level(&self, chunk: &[u8]) -> f32 {
+        let level = audio::level(chunk);
+        (self.events)(Event::Level(level));
+        level
+    }
+
+    fn status(&self, phase: Phase, text: impl Into<String>) {
+        (self.events)(Event::Status(phase, text.into()));
+    }
+}
+
+async fn send_all(stream: &mut Stream, chunks: Vec<Bytes>) -> Result<(), String> {
+    for chunk in chunks {
+        stream.send(chunk).await?;
+    }
+    Ok(())
+}
+
+/// Pastes and shows what a server message brought; returns whether it was speech.
+fn apply(events: &Events, paster: &Paster, update: Update) -> bool {
+    if let Some(text) = update.commit {
+        paster.paste(text + " ");
+    }
+    if let Some(preview) = update.preview {
+        events(Event::Transcript(preview));
+    }
+    if let Some(error) = update.error {
+        eprintln!("streaming error: {error}");
+        events(Event::Note(error));
+    }
+    update.speech
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::platform::fake_tools::FakeTools;
+
+    /// Speech-like PCM, 640 bytes every 20 ms, until killed.
+    const MICROPHONE: &str = "s=speech01; s=$s$s$s$s; s=$s$s$s$s$s; s=$s$s$s$s\n\
+         while :; do printf %s $s; /bin/sleep 0.02; done";
+
+    fn settings() -> Settings {
+        Settings {
+            deepgram_api_key: Some("key".into()),
+            play_sound_feedback: false,
+            hotkey_mode: "hold".into(),
+            ..Settings::default()
+        }
+    }
+
+    struct Session {
+        commands: UnboundedSender<Command>,
+        events: Arc<Mutex<Vec<Event>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Session {
+        fn start(settings: Settings, address: &str) -> Self {
+            crate::install_crypto_provider();
+            let (commands, queue) = unbounded_channel();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let log = events.clone();
+            let sink: Events = Arc::new(move |event| {
+                if !matches!(event, Event::Level(_)) {
+                    log.lock().unwrap().push(event);
+                }
+            });
+            let paster = Paster::new("ctrl-v", sink.clone());
+            let endpoints = Endpoints {
+                deepgram_ws: format!("ws://{address}"),
+                deepgram: format!("http://{address}"),
+                groq: format!("http://{address}"),
+            };
+            let orchestrator =
+                Orchestrator::new(settings, Settings::default, Arc::default(), queue, sink, paster, endpoints);
+            Self { commands, events, task: tokio::spawn(orchestrator.run()) }
+        }
+
+        fn key(&self, down: bool) {
+            self.commands.send(Command::Key { down, at: Instant::now() }).unwrap();
+        }
+
+        async fn until(&self, found: impl Fn(&Event) -> bool) {
+            let wait = async {
+                while !self.events.lock().unwrap().iter().any(&found) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            if timeout(Duration::from_secs(10), wait).await.is_err() {
+                panic!("event missing from {:?}", self.events.lock().unwrap());
+            }
+        }
+
+        async fn until_idle(&self) -> String {
+            self.until(|e| matches!(e, Event::Status(Phase::Idle, _))).await;
+            match self.events.lock().unwrap().iter().find(|e| matches!(e, Event::Status(Phase::Idle, _))) {
+                Some(Event::Status(_, text)) => text.clone(),
+                _ => unreachable!(),
+            }
+        }
+
+        async fn quit(self) {
+            self.commands.send(Command::Quit).unwrap();
+            timeout(Duration::from_secs(5), self.task).await.expect("quits").unwrap();
+        }
+    }
+
+    fn turn(index: i64, event: &str, text: &str) -> Message {
+        let json = serde_json::json!({"type": "TurnInfo", "turn_index": index, "event": event, "transcript": text});
+        Message::text(json.to_string())
+    }
+
+    /// Accepts one stream after `delay`, sends `replies` after the first audio,
+    /// and `last` after CloseStream. Returns the audio.
+    async fn deepgram(listener: TcpListener, delay: u64, replies: Vec<Message>, last: Option<Message>) -> Vec<u8> {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut audio = Vec::new();
+        let mut replies = Some(replies);
+        while let Some(Ok(message)) = socket.next().await {
+            match message {
+                Message::Binary(chunk) => {
+                    audio.extend_from_slice(&chunk);
+                    for reply in replies.take().into_iter().flatten() {
+                        socket.send(reply).await.unwrap();
+                    }
+                }
+                Message::Text(text) => {
+                    assert_eq!(text.as_str(), r#"{"type":"CloseStream"}"#);
+                    if let Some(message) = last {
+                        socket.send(message).await.unwrap();
+                    }
+                    _ = socket.close(None).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        audio
+    }
+
+    async fn listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        (listener, address)
+    }
+
+    #[tokio::test]
+    async fn streams_audio_and_pastes_every_turn() {
+        let tools = FakeTools::new("stream");
+        tools.clipboard();
+        tools.tool("parecord", MICROPHONE);
+        let (listener, address) = listener().await;
+        let replies = vec![turn(0, "Update", "hel"), turn(0, "EndOfTurn", "hello"), turn(1, "Update", "last caf")];
+        let server = tokio::spawn(deepgram(listener, 0, replies, Some(turn(1, "Update", "last café"))));
+
+        let session = Session::start(settings(), &address);
+        session.key(true);
+        session.until(|e| *e == Event::Transcript("hello last caf".into())).await;
+        session.key(false);
+        assert!(session.until_idle().await.starts_with("Streamed in"));
+        assert_eq!(tools.read("output"), "hello last café ");
+        let audio = server.await.unwrap();
+        assert!(!audio.is_empty() && b"speech01".repeat(audio.len() / 8 + 1).starts_with(&audio), "audio reordered");
+        session.quit().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_before_the_socket_opens_ends_the_recording_then() {
+        let tools = FakeTools::new("early-release");
+        tools.clipboard();
+        tools.tool("parecord", MICROPHONE);
+        let (listener, address) = listener().await;
+        let server = tokio::spawn(deepgram(listener, 1000, vec![], Some(turn(0, "Update", "quick"))));
+
+        let session = Session::start(settings(), &address);
+        session.key(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.key(false);
+        assert!(session.until_idle().await.starts_with("Streamed in"));
+        assert_eq!(tools.read("output"), "quick ");
+        let recorded_ms = server.await.unwrap().len() / audio::BYTES_PER_MS;
+        assert!((1..=400).contains(&recorded_ms), "recorded {recorded_ms}ms");
+        session.quit().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_ends_the_session_and_allows_another() {
+        let tools = FakeTools::new("dropped");
+        tools.clipboard();
+        tools.tool("parecord", MICROPHONE);
+        let (listener, address) = listener().await;
+        let session = Session::start(settings(), &address);
+        session.key(true);
+        let (tcp, _) = listener.accept().await.unwrap();
+        drop(tokio_tungstenite::accept_async(tcp).await.unwrap());
+        let status = session.until_idle().await;
+        assert!(!status.starts_with("Streamed"), "{status}");
+        session.key(false);
+
+        session.events.lock().unwrap().clear();
+        let server = tokio::spawn(deepgram(listener, 0, vec![turn(0, "EndOfTurn", "again")], None));
+        session.key(true);
+        session.until(|e| *e == Event::Transcript("again".into())).await;
+        session.key(false);
+        session.until_idle().await;
+        assert_eq!(tools.read("output"), "again ");
+        server.await.unwrap();
+        session.quit().await;
+    }
+
+    #[tokio::test]
+    async fn silence_stops_the_stream() {
+        let tools = FakeTools::new("silence");
+        tools.clipboard();
+        tools.tool("parecord", MICROPHONE);
+        let (listener, address) = listener().await;
+        let server = tokio::spawn(deepgram(listener, 0, vec![], None));
+        let session = Session::start(Settings { vad_streaming_silence_timeout_seconds: 1, ..settings() }, &address);
+        session.key(true);
+        assert_eq!(session.until_idle().await, "Auto-stopped (silence timeout)");
+        server.await.unwrap();
+        session.quit().await;
+    }
+
+    /// Answers one HTTP request after `delay` and returns it.
+    async fn http(listener: TcpListener, delay: u64, status: &str, body: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        loop {
+            tcp.read_buf(&mut request).await.unwrap();
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+            let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap().trim();
+            if request.len() >= end + 4 + length.parse::<usize>().unwrap() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let response =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        tcp.write_all(response.as_bytes()).await.unwrap();
+        request
+    }
+
+    fn batch(provider: &str) -> Settings {
+        Settings {
+            groq_api_key: Some("groq".into()),
+            transcription_provider: provider.into(),
+            deepgram_model: "nova-3".into(),
+            language: "en".into(),
+            ..settings()
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_recordings_are_sent_as_wav_to_either_provider() {
+        let deepgram_reply = r#"{"results":{"channels":[{"alternatives":[{"transcript":" batch text "}]}]}}"#;
+        for (provider, reply, path) in [
+            ("deepgram", deepgram_reply, "POST /v1/listen?model=nova-3&language=en"),
+            ("groq", r#"{"text":" batch text "}"#, "POST /openai/v1/audio/transcriptions"),
+        ] {
+            let tools = FakeTools::new(provider);
+            tools.clipboard();
+            tools.tool("parecord", MICROPHONE);
+            let (listener, address) = listener().await;
+            let server = tokio::spawn(http(listener, 300, "200 OK", reply));
+            let session = Session::start(batch(provider), &address);
+            session.key(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            session.key(false);
+            // A press during processing is refused, and does not stop the work.
+            session.until(|e| matches!(e, Event::Status(Phase::Processing, _))).await;
+            session.key(true);
+            session.key(false);
+            assert!(session.until_idle().await.starts_with("Transcribed in"));
+            session.until(|e| *e == Event::Note("Busy, please wait...".into())).await;
+            assert_eq!(tools.read("output"), "batch text");
+            let request = server.await.unwrap();
+            assert!(request.starts_with(path.as_bytes()));
+            let wav = request.windows(4).position(|w| w == b"RIFF").expect("a WAV file");
+            assert_eq!(&request[wav + 8..wav + 16], b"WAVEfmt ");
+            assert_eq!(&request[wav + 44..wav + 52], b"speech01");
+            session.quit().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_name_their_cause() {
+        let tools = FakeTools::new("failures");
+        tools.clipboard();
+
+        tools.tool("parecord", "while :; do /usr/bin/head -c 640 /dev/zero; /bin/sleep 0.02; done");
+        let session = Session::start(batch("groq"), "127.0.0.1:1");
+        session.key(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.key(false);
+        assert_eq!(session.until_idle().await, NO_AUDIO);
+        session.quit().await;
+
+        tools.tool("parecord", MICROPHONE);
+        let (listener, address) = listener().await;
+        tokio::spawn(http(listener, 0, "401 Unauthorized", "bad key"));
+        let session = Session::start(batch("groq"), &address);
+        session.key(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.key(false);
+        assert_eq!(session.until_idle().await, "API Error (401): bad key");
+        session.quit().await;
+
+        let session = Session::start(Settings { deepgram_api_key: None, ..settings() }, "127.0.0.1:1");
+        session.key(true);
+        assert_eq!(session.until_idle().await, "No API key configured");
+        session.quit().await;
+        assert_eq!(tools.read("output"), "");
+    }
+}
