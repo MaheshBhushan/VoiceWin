@@ -1,3 +1,5 @@
+![Rust](https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white)
+
 <p align="center">
   <img src="assets/icon.png" alt="VoiceWin" width="128" height="128">
 </p>
