@@ -46,7 +46,7 @@ pub struct Machine {
     down_since: Option<Instant>,
     /// A recording this machine started and has not stopped.
     active: bool,
-    /// Hybrid mode: the recording outlives the key press that started it.
+    /// The recording outlives the key press that started it.
     latched: bool,
 }
 
@@ -77,9 +77,9 @@ impl Machine {
         let held = at.saturating_duration_since(self.down_since.take()?);
         match self.mode {
             Mode::Hold => self.stop(),
-            Mode::Toggle => None,
             Mode::Hybrid if held >= HOLD_THRESHOLD || self.latched => self.stop(),
-            Mode::Hybrid => {
+            // Also in toggle mode, because the mode can change during a recording.
+            Mode::Toggle | Mode::Hybrid => {
                 self.latched = true;
                 None
             }
@@ -179,27 +179,15 @@ mod tests {
         SetMode(&'static str),
     }
 
+    /// Starts and stops alternate, and one tap always ends a recording or begins one.
     #[tear_pbt::test(runs = 2000)]
     fn any_history_leaves_a_working_hotkey() {
-        check_histories(false);
-    }
-
-    // KNOWN BUG: a tap-started recording that is switched to hybrid mode needs two taps to stop.
-    #[tear_pbt::test(runs = 2000, failure_dir = "none")]
-    #[should_panic(expected = "Minimal counterexample")]
-    fn known_bug_a_mode_change_while_recording_costs_a_tap() {
-        check_histories(true);
-    }
-
-    /// Starts and stops alternate, and one tap always ends a recording or begins one.
-    #[track_caller]
-    fn check_histories(mode_changes: bool) {
         let mode = || gens::constant_from(["hold", "toggle", "hybrid"]);
         let op = gens::frequency([
             (6, gens::constant(Op::Key)),
             (2, gens::constant(Op::Toggle)),
             (1, gens::constant(Op::Reset)),
-            (4, mode().map(move |mode| if mode_changes { Op::SetMode(mode) } else { Op::Key })),
+            (4, mode().map(Op::SetMode)),
         ]);
         let history = gens::vec(gens::tuple((op, gens::constant_from([0u64, 100, 250, 400]))), 0..=10);
         property((mode(), history), |cx, (mode, history)| {
