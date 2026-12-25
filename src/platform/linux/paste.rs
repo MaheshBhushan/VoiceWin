@@ -36,6 +36,8 @@ impl Paster {
         let (jobs, mut queue) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut keyboard = Keyboard::default();
+            // Starting the daemon takes over half a second; do not leave that to the first paste.
+            keyboard.socket().await;
             let mut failure = None;
             while let Some(job) = queue.recv().await {
                 match job {
@@ -145,14 +147,15 @@ struct Keyboard {
 }
 
 impl Keyboard {
+    async fn socket(&mut self) -> Option<PathBuf> {
+        match self.running_socket() {
+            Some(socket) => Some(socket),
+            None => self.start_daemon().await,
+        }
+    }
+
     async fn ydotool(&mut self, keys: &str) -> bool {
-        let socket = match self.running_socket() {
-            Some(socket) => socket,
-            None => match self.start_daemon().await {
-                Some(socket) => socket,
-                None => return false,
-            },
-        };
+        let Some(socket) = self.socket().await else { return false };
         // The default delay of 12 ms after every event would hold back the paste.
         let mut ydotool = command("ydotool");
         ydotool.args(["key", "--key-delay=1"]).args(keys.split(' ')).env("YDOTOOL_SOCKET", socket);
