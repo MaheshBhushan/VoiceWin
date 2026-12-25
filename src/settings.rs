@@ -1,6 +1,6 @@
 //! `settings.json`, in the format the app has always used.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -85,8 +85,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let path = path();
-        let json = match std::fs::read(&path) {
+        Self::read(&path())
+    }
+
+    fn read(path: &Path) -> Self {
+        let json = match std::fs::read(path) {
             Ok(json) => json,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(e) => {
@@ -95,13 +98,21 @@ impl Settings {
             }
         };
         Self::parse(&json).unwrap_or_else(|e| {
-            eprintln!("cannot parse {}: {e}; using defaults", path.display());
+            // The next save replaces the file, and with it the API keys.
+            let backup = path.with_extension("json.bak");
+            eprintln!("cannot parse {}: {e}; using defaults, see {}", path.display(), backup.display());
+            if let Err(e) = std::fs::copy(path, &backup) {
+                eprintln!("cannot write {}: {e}", backup.display());
+            }
             Self::default()
         })
     }
 
     fn parse(json: &[u8]) -> serde_json::Result<Self> {
-        let mut s: Self = serde_json::from_slice(json)?;
+        let mut s: Self = match serde_json::from_slice(json) {
+            Ok(settings) => settings,
+            Err(_) => Self::parse_valid_fields(serde_json::from_slice(json)?)?,
+        };
         if !matches!(s.deepgram_model.as_str(), "flux-general-multi" | "flux-general-en" | "nova-3") {
             s.deepgram_model = if s.transcription_provider == DEEPGRAM { "nova-3" } else { "flux-general-en" }.into();
         }
@@ -110,6 +121,16 @@ impl Settings {
             s.transcription_provider = STREAMING.into();
         }
         Ok(s)
+    }
+
+    /// Falls back to the default only for the fields that hold an invalid value.
+    fn parse_valid_fields(mut fields: serde_json::Map<String, serde_json::Value>) -> serde_json::Result<Self> {
+        fields.retain(|name, value| {
+            let field = serde_json::Map::from_iter([(name.clone(), value.clone())]);
+            let result = serde_json::from_value::<Self>(field.into());
+            result.inspect_err(|e| eprintln!("invalid setting {name}: {e}; using the default")).is_ok()
+        });
+        serde_json::from_value(fields.into())
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -162,20 +183,32 @@ mod tests {
         assert_eq!(s.transcription_provider, STREAMING);
     }
 
-    // KNOWN BUG: one invalid field resets every setting, and the next save then erases the API keys.
-    /// The API keys survive a load, whatever one other field holds.
-    #[tear_pbt::test(runs = 500, failure_dir = "none")]
-    #[should_panic(expected = "Minimal counterexample")]
-    fn known_bug_one_bad_field_loses_the_api_keys() {
+    #[test]
+    fn an_unreadable_file_is_kept_as_a_backup() {
+        let dir = std::env::temp_dir().join(format!("voicewin-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, broken) = (dir.join("settings.json"), r#"{"DeepgramApiKey":"d" "Language":"de"}"#);
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(Settings::read(&path), Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(), broken);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every other setting survives a load, whatever one field holds.
+    #[tear_pbt::test(runs = 500)]
+    fn one_bad_field_does_not_lose_the_others() {
         let fields: Vec<String> = match serde_json::to_value(Settings::default()).unwrap() {
-            serde_json::Value::Object(fields) => fields.keys().filter(|k| !k.ends_with("ApiKey")).cloned().collect(),
+            serde_json::Value::Object(fields) => {
+                fields.keys().filter(|k| !k.ends_with("ApiKey") && *k != "Language").cloned().collect()
+            }
             _ => unreachable!(),
         };
         let value = gens::constant_from(["null", "-1", "0", "1.5", "true", "\"\"", "\"x\"", "[]"]);
         property((gens::constant_from(fields), value), |_, (field, value)| {
-            let json = format!(r#"{{"GroqApiKey":"g","DeepgramApiKey":"d","{field}":{value}}}"#);
-            let settings = Settings::parse(json.as_bytes()).unwrap_or_default();
+            let json = format!(r#"{{"GroqApiKey":"g","DeepgramApiKey":"d","{field}":{value},"Language":"de"}}"#);
+            let settings = Settings::parse(json.as_bytes()).unwrap();
             prop_assert_eq!((settings.groq_key(), settings.deepgram_key()), (Some("g"), Some("d")));
+            prop_assert_eq!(settings.language, "de");
         })
         .check();
     }
