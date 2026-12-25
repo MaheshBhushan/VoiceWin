@@ -61,7 +61,8 @@ pub fn hotkey_name(modifiers: u32, vk: u32) -> String {
 }
 
 /// Turns raw key events into the next hotkey the user presses: a key with the
-/// modifiers held at the time, or a single modifier pressed and released.
+/// modifiers held at the time. Modifiers alone count once one is released; the
+/// one pressed last is then the key.
 #[derive(Default)]
 pub struct Recorder {
     held: Vec<u32>,
@@ -80,9 +81,11 @@ impl Recorder {
             }
             return None;
         }
-        let was_held = self.held.contains(&vk);
-        self.held.retain(|&k| k != vk);
-        (was_held && self.held.is_empty()).then_some((0, vk))
+        if !self.held.contains(&vk) {
+            return None;
+        }
+        let key = self.held.pop()?;
+        Some((self.modifiers(), key))
     }
 
     pub fn prompt(&self) -> String {
@@ -118,50 +121,29 @@ mod tests {
         assert_eq!(Recorder::default().key(163, false), None);
     }
 
+    /// A completed hotkey holds every key that was down: the one pressed last,
+    /// and the modifiers before it.
     #[tear_pbt::test(runs = 2000)]
     fn a_recorded_hotkey_is_what_was_pressed() {
-        check_recordings(false);
-    }
-
-    // KNOWN BUG: pressing and releasing Ctrl+Shift records only the key released last.
-    #[tear_pbt::test(runs = 2000, failure_dir = "none")]
-    #[should_panic(expected = "Minimal counterexample")]
-    fn known_bug_a_chord_of_modifiers_loses_all_but_one() {
-        check_recordings(true);
-    }
-
-    /// A completed hotkey is a key with the modifiers held at the time, or a
-    /// modifier, which must have been pressed `alone`.
-    #[track_caller]
-    fn check_recordings(alone: bool) {
         let key = gens::constant_from([162u32, 163, 160, 164, 75]);
         property(gens::vec(key, 0..=8), |cx, presses| {
             let mut recorder = Recorder::default();
             let mut held: Vec<u32> = Vec::new();
-            // The modifiers seen since the last moment without any.
-            let mut chord: Vec<u32> = Vec::new();
             for vk in presses {
                 let down = !held.contains(&vk);
-                let bits = held.iter().fold(0, |bits, &k| bits | modifier_bit(k));
                 if down {
-                    if held.is_empty() {
-                        chord.clear();
-                    }
                     held.push(vk);
-                    chord.push(vk);
-                } else {
-                    held.retain(|&k| k != vk);
                 }
-                if let Some(hotkey) = recorder.key(vk, down) {
-                    cx.collect(if down { "combination" } else { "lone modifier" });
-                    if down {
-                        prop_assert_eq!(hotkey, (bits, vk));
-                    } else {
-                        prop_assert_eq!(hotkey, (0, vk));
-                        prop_assert!(!alone || chord == [vk], "{chord:?} was pressed, only {vk} recorded");
-                    }
-                    return;
+                let hotkey = recorder.key(vk, down);
+                if down && modifier_bit(vk) != 0 {
+                    prop_assert_eq!(hotkey, None, "more keys may follow");
+                    continue;
                 }
+                cx.collect(if down { "with a key" } else { "modifiers only" });
+                let last = held.pop().unwrap();
+                let bits = held.iter().fold(0, |bits, &k| bits | modifier_bit(k));
+                prop_assert_eq!(hotkey, Some((bits, last)));
+                return;
             }
         })
         .check();
