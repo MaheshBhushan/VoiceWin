@@ -1,5 +1,6 @@
 //! Runs dictation sessions: hotkey, microphone, transcription, paste.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,11 +77,30 @@ impl Endpoints {
     }
 }
 
+struct Recording {
+    capture: Capture,
+    /// Audio that no session has taken yet.
+    audio: Vec<Bytes>,
+    live: bool,
+}
+
+impl Recording {
+    /// Collects audio until the capture ends. Cancel-safe.
+    async fn fill(&mut self) {
+        while let Some(chunk) = self.capture.read().await {
+            self.audio.push(chunk);
+        }
+        self.live = false;
+    }
+}
+
 pub struct Orchestrator {
     settings: Settings,
     load_settings: fn() -> Settings,
     target: Arc<Target>,
     machine: Machine,
+    /// Recordings that began while an earlier one was processed. Only the last can be live.
+    waiting: VecDeque<Recording>,
     commands: UnboundedReceiver<Command>,
     events: Events,
     paster: Paster,
@@ -102,6 +122,7 @@ impl Orchestrator {
         target.set(settings.hotkey_virtual_key, settings.hotkey_modifiers);
         Self {
             machine: Machine::new(&settings.hotkey_mode),
+            waiting: VecDeque::new(),
             settings,
             load_settings,
             target,
@@ -117,35 +138,40 @@ impl Orchestrator {
     /// Runs until `Command::Quit`, then finishes any paste in progress.
     pub async fn run(mut self) {
         while !self.quit {
-            if self.next_gesture().await == Some(Gesture::Start) {
-                let outcome = self.session().await;
-                self.machine.reset();
-                let text = outcome.unwrap_or_else(|error| {
-                    eprintln!("session failed: {error}");
-                    error
-                });
-                self.status(Phase::Idle, text);
-            }
+            let recording = match self.waiting.pop_front() {
+                Some(recording) => Ok(recording),
+                None if self.next_gesture().await == Some(Gesture::Start) => self.record().await,
+                None => continue,
+            };
+            let outcome = match recording {
+                Ok(recording) => self.session(recording).await,
+                Err(error) => Err(error),
+            };
+            let text = outcome.unwrap_or_else(|error| {
+                eprintln!("session failed: {error}");
+                error
+            });
+            self.status(Phase::Idle, text);
         }
         self.paster.flush().await;
     }
 
-    /// Runs one recording and returns the closing status, `Err` for failures.
-    async fn session(&mut self) -> Result<String, String> {
+    /// Handles one recording and returns the closing status, `Err` for failures.
+    async fn session(&mut self, recording: Recording) -> Result<String, String> {
         let s = &self.settings;
-        match (s.transcription_provider.as_str(), s.deepgram_key(), s.groq_key()) {
-            (_, None, None) => Err("No API key configured".into()),
-            (STREAMING, Some(key), _) => {
+        match s.deepgram_key() {
+            Some(key) if s.transcription_provider == STREAMING => {
                 let key = key.to_owned();
-                self.streaming_session(key).await
+                self.streaming_session(recording, key).await
             }
-            _ => self.batch_session().await,
+            _ => self.batch_session(recording).await,
         }
     }
 
-    async fn streaming_session(&mut self, key: String) -> Result<String, String> {
+    async fn streaming_session(&mut self, mut recording: Recording, key: String) -> Result<String, String> {
         let started = Instant::now();
-        let mut capture = self.start_capture(true, "Recording (connecting)...").await?;
+        self.status(Phase::Recording, "Recording (connecting)...");
+        (self.events)(Event::Started { live: true });
 
         // Record while the socket opens, so the first words are kept.
         let s = &self.settings;
@@ -153,40 +179,41 @@ impl Orchestrator {
         let url = self.endpoints.deepgram_ws.clone() + &path;
         let connecting = Stream::connect(&url, &key);
         tokio::pin!(connecting);
-        let mut buffered: Vec<Bytes> = Vec::new();
-        let mut recording = true;
         let connected = loop {
+            if !recording.live {
+                break self.while_busy(&mut connecting).await;
+            }
             tokio::select! {
                 result = &mut connecting => break result,
-                chunk = capture.read(), if recording => match chunk {
+                chunk = recording.capture.read() => match chunk {
                     Some(chunk) => {
                         self.emit_level(&chunk);
-                        buffered.push(chunk);
+                        recording.audio.push(chunk);
                     }
-                    None => recording = false,
+                    None => self.stop(&mut recording).await,
                 },
-                gesture = self.next_gesture(), if recording => if gesture == Some(Gesture::Stop) || self.quit {
-                    recording = false;
-                    self.stop_capture(&mut capture, |chunk| buffered.push(chunk)).await;
+                gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit {
+                    self.stop(&mut recording).await;
                 },
             }
         };
         let mut stream = match connected {
             Ok(stream) => stream,
             Err(e) => {
-                if recording {
-                    self.stop_capture(&mut capture, drop).await;
+                if recording.live {
+                    self.stop(&mut recording).await;
                 }
                 return Err(e);
             }
         };
+        let buffered = std::mem::take(&mut recording.audio);
         let buffered_ms = buffered.iter().map(Bytes::len).sum::<usize>() / audio::BYTES_PER_MS;
         eprintln!("connected in {}ms, sending {buffered_ms}ms of buffered audio", started.elapsed().as_millis());
         let mut heard_audio = !buffered.is_empty();
         let mut transcript = Transcript::default();
         let mut failure = send_all(&mut stream, buffered).await.err();
         let mut silent = false;
-        if recording {
+        if recording.live {
             self.status(Phase::Recording, "Recording (streaming)...");
             let silence_limit = match self.settings.vad_streaming_silence_timeout_seconds {
                 0 => None,
@@ -195,7 +222,7 @@ impl Orchestrator {
             let mut last_speech = started;
             while failure.is_none() {
                 tokio::select! {
-                    chunk = capture.read() => {
+                    chunk = recording.capture.read() => {
                         let Some(chunk) = chunk else { break };
                         heard_audio = true;
                         self.emit_level(&chunk);
@@ -215,10 +242,9 @@ impl Orchestrator {
                     gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit { break },
                 }
             }
-            let mut tail = Vec::new();
-            self.stop_capture(&mut capture, |chunk| tail.push(chunk)).await;
+            self.stop(&mut recording).await;
             if failure.is_none() {
-                failure = send_all(&mut stream, tail).await.err();
+                failure = send_all(&mut stream, recording.audio).await.err();
             }
         }
 
@@ -249,25 +275,32 @@ impl Orchestrator {
         }
     }
 
-    async fn batch_session(&mut self) -> Result<String, String> {
-        let mut capture = self.start_capture(false, "Recording...").await?;
-        let mut wav = vec![0; audio::WAV_HEADER];
+    async fn batch_session(&mut self, mut recording: Recording) -> Result<String, String> {
+        self.status(Phase::Recording, "Recording...");
+        (self.events)(Event::Started { live: false });
         let mut speaking = None;
-        loop {
+        while recording.live {
             tokio::select! {
-                chunk = capture.read() => {
-                    let Some(chunk) = chunk else { break };
-                    let now = self.emit_level(&chunk) > SPEECH_LEVEL;
-                    if speaking.replace(now) != Some(now) {
-                        (self.events)(Event::Speaking(now));
+                chunk = recording.capture.read() => match chunk {
+                    Some(chunk) => {
+                        let now = self.emit_level(&chunk) > SPEECH_LEVEL;
+                        if speaking.replace(now) != Some(now) {
+                            (self.events)(Event::Speaking(now));
+                        }
+                        recording.audio.push(chunk);
                     }
-                    wav.extend_from_slice(&chunk);
-                }
-                gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit { break },
+                    None => self.stop(&mut recording).await,
+                },
+                gesture = self.next_gesture() => if gesture == Some(Gesture::Stop) || self.quit {
+                    self.stop(&mut recording).await;
+                },
             }
         }
         self.status(Phase::Processing, "Processing...");
-        self.stop_capture(&mut capture, |chunk| wav.extend_from_slice(&chunk)).await;
+        let mut wav = vec![0; audio::WAV_HEADER];
+        for chunk in std::mem::take(&mut recording.audio) {
+            wav.extend_from_slice(&chunk);
+        }
         audio::write_wav_header(&mut wav);
 
         if wav.len() < 1000 {
@@ -324,32 +357,46 @@ impl Orchestrator {
         }
     }
 
-    async fn start_capture(&self, live: bool, status: &str) -> Result<Capture, String> {
-        self.status(Phase::Recording, status);
-        let capture = Capture::start(self.settings.input_device_number)
-            .await
-            .map_err(|e| format!("Error: cannot record from the microphone: {e}"))?;
-        (self.events)(Event::Started { live });
+    /// Turns the microphone on.
+    async fn record(&mut self) -> Result<Recording, String> {
+        let s = &self.settings;
+        let capture = if s.deepgram_key().or(s.groq_key()).is_none() {
+            Err("No API key configured".into())
+        } else {
+            let capture = Capture::start(s.input_device_number).await;
+            capture.map_err(|e| format!("Error: cannot record from the microphone: {e}"))
+        };
+        let capture = capture.inspect_err(|_| self.machine.reset())?;
         if self.settings.play_sound_feedback {
             self.sounds.start();
         }
-        Ok(capture)
+        Ok(Recording { capture, audio: Vec::new(), live: true })
     }
 
-    /// Stops recording and hands over the audio still in the pipe.
-    async fn stop_capture(&self, capture: &mut Capture, mut chunk: impl FnMut(Bytes)) {
-        capture.stop();
-        while let Some(rest) = capture.read().await {
-            chunk(rest);
-        }
+    /// Ends the live recording and collects the audio still in the pipe.
+    async fn stop(&mut self, recording: &mut Recording) {
+        self.machine.reset();
+        recording.capture.stop();
+        recording.fill().await;
         if self.settings.play_sound_feedback {
             self.sounds.stop();
         }
     }
 
-    /// Waits for the next command and applies it. Cancel-safe.
+    /// Waits for the next command and applies it. Meanwhile, reads the audio of
+    /// a live recording that waits for its session. Cancel-safe.
     async fn next_gesture(&mut self) -> Option<Gesture> {
-        match self.commands.recv().await {
+        let command = match self.waiting.back_mut().filter(|recording| recording.live) {
+            Some(recording) => tokio::select! {
+                command = self.commands.recv() => command,
+                () = recording.fill() => {
+                    self.machine.reset();
+                    return None;
+                }
+            },
+            None => self.commands.recv().await,
+        };
+        match command {
             Some(Command::Key { down, at }) => self.machine.key(down, at),
             Some(Command::Toggle) => self.machine.toggle(),
             Some(Command::Reload) => {
@@ -366,16 +413,28 @@ impl Orchestrator {
         }
     }
 
-    /// Drives `work` to completion while turning away new recordings.
+    /// Drives `work` to completion. A recording that starts meanwhile waits for its session.
     async fn while_busy<T>(&mut self, work: impl Future<Output = T>) -> T {
-        self.machine.reset();
         tokio::pin!(work);
         loop {
             tokio::select! {
                 result = &mut work => return result,
-                gesture = self.next_gesture(), if !self.quit => if gesture == Some(Gesture::Start) {
-                    self.machine.reset();
-                    (self.events)(Event::Note("Busy, please wait...".into()));
+                gesture = self.next_gesture(), if !self.quit => match gesture {
+                    Some(Gesture::Start) => {
+                        let note = match self.record().await {
+                            Ok(recording) => {
+                                self.waiting.push_back(recording);
+                                "Recording (finishing the previous one)...".into()
+                            }
+                            Err(error) => error,
+                        };
+                        (self.events)(Event::Note(note));
+                    }
+                    Some(Gesture::Stop) => if let Some(mut recording) = self.waiting.pop_back() {
+                        self.stop(&mut recording).await;
+                        self.waiting.push_back(recording);
+                    },
+                    None => {}
                 },
             }
         }
@@ -499,6 +558,18 @@ mod tests {
             match self.events.lock().unwrap().iter().find(|e| matches!(e, Event::Status(Phase::Idle, _))) {
                 Some(Event::Status(_, text)) => text.clone(),
                 _ => unreachable!(),
+            }
+        }
+
+        /// Waits until nothing happens any more.
+        async fn settle(&self) {
+            let count = || self.events.lock().unwrap().len();
+            loop {
+                let before = count();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if count() == before {
+                    return;
+                }
             }
         }
 
@@ -628,7 +699,7 @@ mod tests {
     }
 
     /// Answers one HTTP request after `delay` and returns it.
-    async fn http(listener: TcpListener, delay: u64, status: &str, body: &str) -> Vec<u8> {
+    async fn http(listener: &TcpListener, delay: u64, status: &str, body: &str) -> Vec<u8> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut tcp, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -669,23 +740,28 @@ mod tests {
             tools.clipboard();
             tools.tool("parecord", MICROPHONE);
             let (listener, address) = listener().await;
-            let server = tokio::spawn(http(listener, 300, "200 OK", reply));
+            let server = tokio::spawn(async move {
+                [http(&listener, 400, "200 OK", reply).await, http(&listener, 0, "200 OK", reply).await]
+            });
             let session = Session::start(batch(provider), &address);
             session.key(true);
             tokio::time::sleep(Duration::from_millis(300)).await;
             session.key(false);
-            // A press during processing is refused, and does not stop the work.
+            // A dictation during processing is recorded at once and sent next.
             session.until(|e| matches!(e, Event::Status(Phase::Processing, _))).await;
             session.key(true);
+            tokio::time::sleep(Duration::from_millis(200)).await;
             session.key(false);
             assert!(session.until_idle().await.starts_with("Transcribed in"));
-            session.until(|e| *e == Event::Note("Busy, please wait...".into())).await;
-            assert_eq!(tools.read("output"), "batch text");
-            let request = server.await.unwrap();
-            assert!(request.starts_with(path.as_bytes()));
-            let wav = request.windows(4).position(|w| w == b"RIFF").expect("a WAV file");
-            assert_eq!(&request[wav + 8..wav + 16], b"WAVEfmt ");
-            assert_eq!(&request[wav + 44..wav + 52], b"speech01");
+            session.settle().await;
+            assert_eq!(tools.read("output"), "batch textbatch text");
+            for request in server.await.unwrap() {
+                assert!(request.starts_with(path.as_bytes()));
+                let wav = request.windows(4).position(|w| w == b"RIFF").expect("a WAV file");
+                assert_eq!(&request[wav + 8..wav + 16], b"WAVEfmt ");
+                assert_eq!(&request[wav + 44..wav + 52], b"speech01");
+                assert!(request.len() - wav > 100 * audio::BYTES_PER_MS, "audio is missing");
+            }
             session.quit().await;
         }
     }
@@ -705,7 +781,7 @@ mod tests {
 
         tools.tool("parecord", MICROPHONE);
         let (listener, address) = listener().await;
-        tokio::spawn(http(listener, 0, "401 Unauthorized", "bad key"));
+        tokio::spawn(async move { http(&listener, 0, "401 Unauthorized", "bad key").await });
         let session = Session::start(batch("groq"), &address);
         session.key(true);
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -771,11 +847,11 @@ mod tests {
                     session.key(false);
                 }
                 // A latched recording needs one more tap.
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                session.settle().await;
                 if started() > idle() {
                     session.key(true);
                     session.key(false);
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    session.settle().await;
                 }
                 prop_assert_eq!(started(), idle(), "a recording did not end");
                 let before = started();
@@ -785,7 +861,7 @@ mod tests {
                 if mode == "toggle" {
                     session.commands.send(Command::Toggle).unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                session.settle().await;
                 prop_assert!(started() > before, "the app stopped recording");
                 let counts = (started(), idle());
                 session.quit().await;
@@ -797,19 +873,17 @@ mod tests {
             let expected: String = (0..started).map(|i| format!("w{i} ")).collect();
             prop_assert_eq!(output, expected);
         })
-        // A press that is refused must not count as a running recording.
+        // Every press falls into the processing of the first recording.
         .example(("toggle", vec![0; 5], vec![]))
         .slow_case_ms(None)
         .check();
     }
 
-    // KNOWN BUG: a press while the previous paste settles is refused, and nothing
-    // is recorded for as long as the key is then held.
-    #[tear_pbt::test(runs = 8, failure_dir = "none")]
-    #[should_panic(expected = "Minimal counterexample")]
-    fn known_bug_a_quick_second_dictation_is_dropped() {
+    /// The second press can come while the first text is transcribed or pasted.
+    #[tear_pbt::test(runs = 8)]
+    fn a_quick_second_dictation_is_recorded() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        property(gens::constant_from([500u64, 400, 300, 200, 100, 50]), move |_, pause| {
+        property(gens::constant_from([500u64, 400, 300, 200, 100, 50, 0]), move |_, pause| {
             let output = runtime.block_on(async {
                 let tools = FakeTools::new("quick-second");
                 tools.clipboard();
@@ -823,13 +897,14 @@ mod tests {
                     session.key(false);
                     tokio::time::sleep(Duration::from_millis(pause)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                session.settle().await;
                 session.quit().await;
                 server.abort();
                 tools.read("output")
             });
             prop_assert_eq!(output, "w0 w1 ", "second press {pause} ms after the first release");
         })
+        .slow_case_ms(None)
         .check();
     }
 }

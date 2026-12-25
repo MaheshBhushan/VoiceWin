@@ -10,7 +10,7 @@ cargo clippy --all-targets
 ./install-linux.sh            # release build, installed to ~/.local
 ```
 
-Property tests use `tear-pbt`. `PBT_MAX_RUNS=1000 cargo test NAME` searches longer, and a failure prints the `PBT_REPLAY` command that repeats it. Tests named `known_bug_*` expect a failure: after a fix, remove `#[should_panic]` and the prefix.
+Property tests use `tear-pbt`. `PBT_MAX_RUNS=1000 cargo test NAME` searches longer, and a failure prints the `PBT_REPLAY` command that repeats it.
 
 `cargo-zigbuild` with `--target x86_64-pc-windows-gnu` builds the Windows version on Linux.
 
@@ -33,6 +33,7 @@ Both platform modules export the same names. Code outside `src/platform` must no
 - The main process runs one single-threaded tokio runtime. A session is one async function, so its state lives in local variables and needs no locks.
 - Only blocking work gets its own thread: the key listener, the overlay, HTTP requests, and the Windows message loop, microphone and paste queue.
 - The settings window is a child process (`--settings-window`), so the GUI toolkit uses no memory while the window is closed. Status lines go to its standard input; it prints `reload` after saving.
+- A press during processing starts the microphone at once. The recording waits in `Orchestrator::waiting`, and `next_gesture` reads its audio until its session begins. Only the newest recording can be live.
 - Futures in `select!` branches must be cancel-safe: `Capture::read`, `Stream::next` and `Orchestrator::next_gesture`.
 
 ## Rules that are easy to break
