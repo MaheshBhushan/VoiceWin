@@ -66,11 +66,11 @@ pub struct Endpoints {
     pub groq: String,
 }
 
-impl Default for Endpoints {
-    fn default() -> Self {
+impl Endpoints {
+    pub fn new(deepgram_host: &str) -> Self {
         Self {
-            deepgram_ws: "wss://api.deepgram.com".into(),
-            deepgram: "https://api.deepgram.com".into(),
+            deepgram_ws: format!("wss://{deepgram_host}"),
+            deepgram: format!("https://{deepgram_host}"),
             groq: "https://api.groq.com".into(),
         }
     }

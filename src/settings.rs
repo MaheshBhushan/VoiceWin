@@ -31,6 +31,8 @@ pub struct Settings {
     /// Index into the platform's list of input devices; -1 is the system default.
     pub input_device_number: i32,
     pub deepgram_model: String,
+    /// API server. A nearby region, such as `api.eu.deepgram.com`, pastes sooner.
+    pub deepgram_host: String,
     /// Names and terms that Deepgram should recognise.
     pub deepgram_keyterms: Vec<String>,
     pub linux_paste_shortcut: String,
@@ -61,6 +63,7 @@ impl Default for Settings {
             groq_model: "whisper-large-v3-turbo".into(),
             input_device_number: -1,
             deepgram_model: "flux-general-en".into(),
+            deepgram_host: "api.deepgram.com".into(),
             deepgram_keyterms: Vec::new(),
             linux_paste_shortcut: "ctrl-shift-v".into(),
             hotkey_mode: "toggle".into(),

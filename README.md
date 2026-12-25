@@ -82,6 +82,10 @@ The program is `target\release\voicewin.exe`.
 
 Streaming starts recording at once and buffers audio until the connection is open, so the first words are kept. It stops by itself after a configurable time without speech. AI enhancement applies to batch transcripts only, because it would delay and reorder live phrases.
 
+### Deepgram region
+
+Text arrives sooner from a nearby server. In Europe, set `"DeepgramHost": "api.eu.deepgram.com"` in `settings.json` and restart VoiceWin. The default is `api.deepgram.com`. The API key and the price are the same for both.
+
 ### Custom words
 
 List the names and terms that Deepgram gets wrong under **Custom Words**, one per line. VoiceWin sends them with every Deepgram request, for all models. Deepgram accepts up to 100 words or phrases with 500 tokens in total, and recommends the 20 to 50 most important ones. Leave out common words. Groq does not use the list.

@@ -94,7 +94,7 @@ async fn paste(keyboard: &mut Keyboard, text: &str, shortcut: &str) -> Result<()
     }
     let ready = async {
         while !(clipboard_is(text, false).await && (!primary || clipboard_is(text, true).await)) {
-            sleep(Duration::from_millis(30)).await;
+            sleep(Duration::from_millis(5)).await;
         }
     };
     if timeout(VERIFY_TIMEOUT, ready).await.is_err() {
@@ -153,7 +153,10 @@ impl Keyboard {
                 None => return false,
             },
         };
-        succeeds(command("ydotool").arg("key").args(keys.split(' ')).env("YDOTOOL_SOCKET", socket)).await
+        // The default delay of 12 ms after every event would hold back the paste.
+        let mut ydotool = command("ydotool");
+        ydotool.args(["key", "--key-delay=1"]).args(keys.split(' ')).env("YDOTOOL_SOCKET", socket);
+        succeeds(&mut ydotool).await
     }
 
     fn running_socket(&mut self) -> Option<PathBuf> {
@@ -245,7 +248,8 @@ mod tests {
         assert_eq!(tools.read("output"), "first ü second third");
         assert_eq!(
             tools.read("keys"),
-            "key 42:1 110:1 110:0 42:0\nkey 29:1 42:1 47:1 47:0 42:0 29:0\nkey 29:1 47:1 47:0 29:0\n"
+            "key --key-delay=1 42:1 110:1 110:0 42:0\nkey --key-delay=1 29:1 42:1 47:1 47:0 42:0 29:0\n\
+             key --key-delay=1 29:1 47:1 47:0 29:0\n"
         );
     }
 

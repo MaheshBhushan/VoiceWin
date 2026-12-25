@@ -108,15 +108,9 @@ async fn run() {
     };
     let paster = Paster::new(&settings.linux_paste_shortcut, events.clone());
     let start_minimized = settings.start_minimized;
-    let orchestrator = Orchestrator::new(
-        settings,
-        Settings::load,
-        target.clone(),
-        command_queue,
-        events,
-        paster,
-        Endpoints::default(),
-    );
+    let endpoints = Endpoints::new(&settings.deepgram_host);
+    let orchestrator =
+        Orchestrator::new(settings, Settings::load, target.clone(), command_queue, events, paster, endpoints);
     let mut sessions = tokio::spawn(orchestrator.run());
     let shell = Shell::start(target, commands.clone(), actions.clone());
 
