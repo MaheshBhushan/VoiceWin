@@ -46,6 +46,7 @@ pub fn write_wav_header(wav: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn measures_extreme_samples_without_overflow() {
@@ -53,5 +54,24 @@ mod tests {
         assert_eq!(level(&pcm), 1.0);
         assert_eq!(peak(&pcm), 32768);
         assert_eq!(level(&[]), 0.0);
+    }
+
+    #[tear_pbt::test]
+    fn the_wav_header_describes_the_samples() {
+        property(gens::vec(gens::i16_range(i16::MIN..=i16::MAX), 0..=50), |_, samples| {
+            let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut wav = vec![0; WAV_HEADER];
+            wav.extend_from_slice(&pcm);
+            write_wav_header(&mut wav);
+            let field = |at: usize| u32::from_le_bytes(wav[at..at + 4].try_into().unwrap()) as usize;
+            prop_assert_eq!((field(4), field(40)), (wav.len() - 8, pcm.len()));
+            prop_assert_eq!(&wav[WAV_HEADER..], &pcm[..]);
+            prop_assert!((0.0..=1.0).contains(&level(&pcm)));
+            prop_assert_eq!(
+                usize::from(peak(&pcm)),
+                samples.iter().map(|s| s.unsigned_abs().into()).max().unwrap_or(0)
+            );
+        })
+        .check();
     }
 }

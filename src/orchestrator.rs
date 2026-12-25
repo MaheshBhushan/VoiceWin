@@ -430,6 +430,7 @@ fn apply(events: &Events, paster: &Paster, update: Update) -> bool {
 mod tests {
     use futures_util::{SinkExt, StreamExt};
     use std::sync::Mutex;
+    use tear_pbt::prelude::*;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
     use tokio_tungstenite::tungstenite::Message;
@@ -717,5 +718,118 @@ mod tests {
         assert_eq!(session.until_idle().await, "No API key configured");
         session.quit().await;
         assert_eq!(tools.read("output"), "");
+    }
+
+    /// Serves any number of streams. Stream `i` opens after `delays[i]` ms and
+    /// says "w<i>" once the client asks it to close.
+    async fn deepgram_server(listener: TcpListener, delays: Vec<u64>) {
+        for i in 0.. {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let delay = delays.get(i).copied().unwrap_or(0);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else { return };
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_text() {
+                        _ = socket.send(turn(0, "EndOfTurn", &format!("w{i}"))).await;
+                        _ = socket.close(None).await;
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Whatever the timing of the key, every recording ends, pastes its words once
+    /// and in order, and leaves an app that records again.
+    #[tear_pbt::test(runs = 4)]
+    fn any_key_timing_pastes_every_recording_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mode = gens::constant_from(["hold", "toggle", "hybrid"]);
+        let waits = gens::vec(gens::constant_from([0u64, 5, 60, 150, 300]), 0..=8);
+        let delays = gens::vec(gens::constant_from([0u64, 40, 120]), 0..=4);
+        property((mode, waits, delays), move |cx, (mode, waits, delays)| {
+            let (started, idle, output) = runtime.block_on(async {
+                let tools = FakeTools::new("any-timing");
+                tools.clipboard();
+                tools.tool("parecord", MICROPHONE);
+                let (listener, address) = listener().await;
+                let server = tokio::spawn(deepgram_server(listener, delays));
+                let session = Session::start(Settings { hotkey_mode: mode.into(), ..settings() }, &address);
+                let count = |found: fn(&Event) -> bool| {
+                    session.events.lock().unwrap().iter().filter(|event| found(event)).count()
+                };
+                let started = || count(|e| matches!(e, Event::Started { .. }));
+                let idle = || count(|e| matches!(e, Event::Status(Phase::Idle, _)));
+                let mut down = false;
+                for wait in waits {
+                    down = !down;
+                    session.key(down);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+                if down {
+                    session.key(false);
+                }
+                // A latched recording needs one more tap.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if started() > idle() {
+                    session.key(true);
+                    session.key(false);
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                prop_assert_eq!(started(), idle(), "a recording did not end");
+                let before = started();
+                session.key(true);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                session.key(false);
+                if mode == "toggle" {
+                    session.commands.send(Command::Toggle).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                prop_assert!(started() > before, "the app stopped recording");
+                let counts = (started(), idle());
+                session.quit().await;
+                server.abort();
+                (counts.0, counts.1, tools.read("output"))
+            });
+            cx.collect(format!("{started} recordings"));
+            prop_assert_eq!(started, idle);
+            let expected: String = (0..started).map(|i| format!("w{i} ")).collect();
+            prop_assert_eq!(output, expected);
+        })
+        // A press that is refused must not count as a running recording.
+        .example(("toggle", vec![0; 5], vec![]))
+        .slow_case_ms(None)
+        .check();
+    }
+
+    // KNOWN BUG: a press while the previous paste settles is refused, and nothing
+    // is recorded for as long as the key is then held.
+    #[tear_pbt::test(runs = 8, failure_dir = "none")]
+    #[should_panic(expected = "Minimal counterexample")]
+    fn known_bug_a_quick_second_dictation_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        property(gens::constant_from([500u64, 400, 300, 200, 100, 50]), move |_, pause| {
+            let output = runtime.block_on(async {
+                let tools = FakeTools::new("quick-second");
+                tools.clipboard();
+                tools.tool("parecord", MICROPHONE);
+                let (listener, address) = listener().await;
+                let server = tokio::spawn(deepgram_server(listener, vec![]));
+                let session = Session::start(settings(), &address);
+                for _ in 0..2 {
+                    session.key(true);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    session.key(false);
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                session.quit().await;
+                server.abort();
+                tools.read("output")
+            });
+            prop_assert_eq!(output, "w0 w1 ", "second press {pause} ms after the first release");
+        })
+        .check();
     }
 }

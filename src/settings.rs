@@ -136,6 +136,7 @@ fn path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn reads_files_written_by_the_dotnet_app() {
@@ -159,5 +160,47 @@ mod tests {
     fn batch_provider_with_a_flux_model_becomes_streaming() {
         let s = Settings::parse(br#"{"TranscriptionProvider":"deepgram","DeepgramModel":"flux-general-en"}"#).unwrap();
         assert_eq!(s.transcription_provider, STREAMING);
+    }
+
+    // KNOWN BUG: one invalid field resets every setting, and the next save then erases the API keys.
+    /// The API keys survive a load, whatever one other field holds.
+    #[tear_pbt::test(runs = 500, failure_dir = "none")]
+    #[should_panic(expected = "Minimal counterexample")]
+    fn known_bug_one_bad_field_loses_the_api_keys() {
+        let fields: Vec<String> = match serde_json::to_value(Settings::default()).unwrap() {
+            serde_json::Value::Object(fields) => fields.keys().filter(|k| !k.ends_with("ApiKey")).cloned().collect(),
+            _ => unreachable!(),
+        };
+        let value = gens::constant_from(["null", "-1", "0", "1.5", "true", "\"\"", "\"x\"", "[]"]);
+        property((gens::constant_from(fields), value), |_, (field, value)| {
+            let json = format!(r#"{{"GroqApiKey":"g","DeepgramApiKey":"d","{field}":{value}}}"#);
+            let settings = Settings::parse(json.as_bytes()).unwrap_or_default();
+            prop_assert_eq!((settings.groq_key(), settings.deepgram_key()), (Some("g"), Some("d")));
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn a_saved_file_loads_as_the_same_settings() {
+        let provider = gens::constant_from(["groq", DEEPGRAM, STREAMING, "other"]);
+        let model = gens::constant_from(["nova-3", "nova-2", "flux-general-en", "flux-general-multi"]);
+        let text = || gens::string().max_len(8);
+        property((provider, model, gens::vec(text(), 0..=3), text(), gens::i32_range(-1..=9)), |_, case| {
+            let (provider, model, keyterms, prompt, device) = case;
+            let written = Settings {
+                transcription_provider: provider.into(),
+                deepgram_model: model.into(),
+                deepgram_keyterms: keyterms,
+                ai_enhancement_prompt: prompt,
+                input_device_number: device,
+                ..Settings::default()
+            };
+            let loaded = Settings::parse(&serde_json::to_vec(&written).unwrap()).unwrap();
+            let again = Settings::parse(&serde_json::to_vec(&loaded).unwrap()).unwrap();
+            prop_assert_eq!(&again, &loaded);
+            prop_assert_eq!(loaded.deepgram_keyterms, written.deepgram_keyterms);
+            prop_assert!(loaded.transcription_provider != DEEPGRAM || loaded.deepgram_model == "nova-3");
+        })
+        .check();
     }
 }

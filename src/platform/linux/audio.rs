@@ -93,7 +93,10 @@ pub fn input_devices() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nth_source;
+    use tear_pbt::prelude::*;
+
+    use super::super::fake_tools::FakeTools;
+    use super::{Capture, nth_source};
 
     #[test]
     fn indexes_sources_without_monitors() {
@@ -101,5 +104,40 @@ mod tests {
         assert_eq!(nth_source(listing, 0).as_deref(), Some("mic.a"));
         assert_eq!(nth_source(listing, 1).as_deref(), Some("mic.b"));
         assert_eq!(nth_source(listing, 2), None);
+    }
+
+    #[tear_pbt::test(runs = 25)]
+    fn chunks_hold_whole_samples_however_the_pipe_splits_them() {
+        check_chunks(false);
+    }
+
+    // KNOWN BUG: a single byte from the pipe becomes an empty chunk. Deepgram
+    // takes an empty message as the end of the stream, so the rest is lost.
+    #[tear_pbt::test(runs = 25, failure_dir = "none")]
+    #[should_panic(expected = "Minimal counterexample")]
+    fn known_bug_a_single_byte_ends_the_stream() {
+        check_chunks(true);
+    }
+
+    #[track_caller]
+    fn check_chunks(never_empty: bool) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        property(gens::vec(gens::usize_range(1..=5), 1..=4), move |_, writes| {
+            runtime.block_on(async {
+                let tools = FakeTools::new(&format!("split-audio-{never_empty}"));
+                let script: String =
+                    writes.iter().map(|&n| format!("printf %s {}; /bin/sleep 0.01\n", "x".repeat(n))).collect();
+                tools.tool("parecord", &script);
+                let mut capture = Capture::start(-1).await.unwrap();
+                let mut total = 0;
+                while let Some(chunk) = capture.read().await {
+                    prop_assert!(!never_empty || !chunk.is_empty(), "empty chunk");
+                    prop_assert_eq!(chunk.len() % 2, 0);
+                    total += chunk.len();
+                }
+                prop_assert_eq!(total, writes.iter().sum::<usize>() & !1);
+            });
+        })
+        .check();
     }
 }

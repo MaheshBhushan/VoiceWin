@@ -122,6 +122,7 @@ fn parse_mode(mode: &str) -> Mode {
 mod tests {
     use super::Gesture::*;
     use super::*;
+    use tear_pbt::prelude::*;
 
     /// Plays (down, milliseconds) events and collects the gestures.
     fn play(m: &mut Machine, events: &[(bool, u64)]) -> Vec<Option<Gesture>> {
@@ -168,5 +169,75 @@ mod tests {
             let stops = play(&mut m, &[(true, 0), (false, 50)]).into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(stops, [Stop], "{mode}");
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Key,
+        Toggle,
+        Reset,
+        SetMode(&'static str),
+    }
+
+    #[tear_pbt::test(runs = 2000)]
+    fn any_history_leaves_a_working_hotkey() {
+        check_histories(false);
+    }
+
+    // KNOWN BUG: a tap-started recording that is switched to hybrid mode needs two taps to stop.
+    #[tear_pbt::test(runs = 2000, failure_dir = "none")]
+    #[should_panic(expected = "Minimal counterexample")]
+    fn known_bug_a_mode_change_while_recording_costs_a_tap() {
+        check_histories(true);
+    }
+
+    /// Starts and stops alternate, and one tap always ends a recording or begins one.
+    #[track_caller]
+    fn check_histories(mode_changes: bool) {
+        let mode = || gens::constant_from(["hold", "toggle", "hybrid"]);
+        let op = gens::frequency([
+            (6, gens::constant(Op::Key)),
+            (2, gens::constant(Op::Toggle)),
+            (1, gens::constant(Op::Reset)),
+            (4, mode().map(move |mode| if mode_changes { Op::SetMode(mode) } else { Op::Key })),
+        ]);
+        let history = gens::vec(gens::tuple((op, gens::constant_from([0u64, 100, 250, 400]))), 0..=10);
+        property((mode(), history), |cx, (mode, history)| {
+            let mut m = Machine::new(mode);
+            let (mut now, mut down, mut recording) = (Instant::now(), false, false);
+            let check = |gesture: Option<Gesture>, recording: &mut bool| {
+                if let Some(gesture) = gesture {
+                    prop_assert_eq!(gesture == Start, !*recording, "gesture {gesture:?}");
+                    *recording = gesture == Start;
+                }
+            };
+            for (op, wait) in history {
+                now += Duration::from_millis(wait);
+                match op {
+                    Op::Key => {
+                        down = !down;
+                        check(m.key(down, now), &mut recording);
+                    }
+                    Op::Toggle => {
+                        let before = recording;
+                        check(m.toggle(), &mut recording);
+                        prop_assert_ne!(before, recording, "the tray click did nothing");
+                    }
+                    Op::Reset => {
+                        m.reset();
+                        recording = false;
+                    }
+                    Op::SetMode(mode) => m.set_mode(mode),
+                }
+            }
+            if down {
+                check(m.key(false, now), &mut recording);
+            }
+            cx.collect(if recording { "recording" } else { "idle" });
+            let tap = [m.key(true, now), m.key(false, now + Duration::from_millis(50))];
+            let first = tap.into_iter().flatten().next();
+            prop_assert_eq!(first, Some(if recording { Stop } else { Start }), "one tap");
+        })
+        .check();
     }
 }

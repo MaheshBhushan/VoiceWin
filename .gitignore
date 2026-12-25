@@ -9,3 +9,6 @@ Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Saved failures of property tests
+.tear-failures/

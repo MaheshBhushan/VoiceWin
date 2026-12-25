@@ -10,6 +10,8 @@ cargo clippy --all-targets
 ./install-linux.sh            # release build, installed to ~/.local
 ```
 
+Property tests use `tear-pbt`. `PBT_MAX_RUNS=1000 cargo test NAME` searches longer, and a failure prints the `PBT_REPLAY` command that repeats it. Tests named `known_bug_*` expect a failure: after a fix, remove `#[should_panic]` and the prefix.
+
 `cargo-zigbuild` with `--target x86_64-pc-windows-gnu` builds the Windows version on Linux.
 
 ## Layout

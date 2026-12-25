@@ -43,6 +43,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

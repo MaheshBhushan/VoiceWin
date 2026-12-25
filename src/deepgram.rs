@@ -303,6 +303,7 @@ pub fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     fn play(messages: &[serde_json::Value]) -> (Vec<String>, Vec<String>, Transcript) {
         let mut t = Transcript::default();
@@ -380,5 +381,94 @@ mod tests {
         ] {
             assert!(path.ends_with("&keyterm=Claude%20Code&keyterm=C%26A"), "{path}");
         }
+    }
+
+    fn words() -> Gen<String> {
+        gens::vec(gens::constant_from(["a", "b", "ü", " ", ""]), 0..=4).map(|w| w.concat())
+    }
+
+    /// Every final reaches the target once, in order, whatever interims come between.
+    #[tear_pbt::test(runs = 500)]
+    fn nova_loses_and_repeats_nothing() {
+        let message = gens::tuple((gens::bool(), words()));
+        property(gens::vec(message, 0..=12), |_, messages| {
+            let json: Vec<_> = messages
+                .iter()
+                .map(|(is_final, text)| {
+                    serde_json::json!({"type": "Results", "is_final": is_final,
+                        "channel": {"alternatives": [{"transcript": text}]}})
+                })
+                .collect();
+            let (commits, previews, _) = play(&json);
+            let finals = messages.iter().filter(|(is_final, _)| *is_final).map(|(_, text)| text.trim());
+            let finals: Vec<_> = finals.filter(|text| !text.is_empty()).collect();
+            prop_assert_eq!(&commits, &finals);
+            if let Some((_, last)) = messages.last() {
+                let mut shown = finals;
+                if !messages.last().unwrap().0 && !last.trim().is_empty() {
+                    shown.push(last.trim());
+                }
+                prop_assert_eq!(previews.last(), Some(&shown.join(" ")));
+            }
+        })
+        .check();
+    }
+
+    /// Each turn commits its last text once, also with repeated and late messages
+    /// and when the stream closes during a turn.
+    #[tear_pbt::test(runs = 500)]
+    fn flux_commits_the_last_text_of_every_turn() {
+        let update = gens::tuple((gens::constant_from(["Update", "EagerEndOfTurn", "TurnResumed"]), words()));
+        let turn = gens::tuple((gens::vec(update, 0..=3), words(), gens::bool()));
+        property((gens::vec(turn, 0..=5), gens::bool()), |_, (turns, last_is_open)| {
+            let (mut messages, mut expected) = (vec![], vec![]);
+            let count = turns.len();
+            let mut send = |turn: usize, event: &str, text: &str| {
+                messages.push(serde_json::json!(
+                    {"type": "TurnInfo", "turn_index": turn, "event": event, "transcript": text}));
+            };
+            for (i, (updates, end, repeat)) in turns.iter().enumerate() {
+                send(i, "StartOfTurn", "");
+                for (event, text) in updates {
+                    send(i, event, text);
+                }
+                if i + 1 == count && last_is_open {
+                    expected.push(updates.last().map_or("", |(_, text)| text.trim()));
+                    break;
+                }
+                send(i, "EndOfTurn", end);
+                if *repeat {
+                    send(i, "EndOfTurn", "late");
+                    send(i, "Update", "late");
+                }
+                expected.push(end.trim());
+            }
+            let (mut commits, _, mut transcript) = play(&messages);
+            commits.extend(transcript.finish().commit);
+            expected.retain(|text| !text.is_empty());
+            prop_assert_eq!(commits, expected);
+            prop_assert_eq!(transcript.finish(), Update::default(), "finished twice");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn keyterms_survive_url_encoding() {
+        property(gens::string().max_len(12), |_, term| {
+            let encoded = encode(&term);
+            prop_assert!(encoded.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b)));
+            let mut bytes = encoded.bytes();
+            let mut decoded = Vec::new();
+            while let Some(b) = bytes.next() {
+                decoded.push(if b == b'%' {
+                    let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+                    u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
+                } else {
+                    b
+                });
+            }
+            prop_assert_eq!(String::from_utf8(decoded).unwrap(), term);
+        })
+        .check();
     }
 }

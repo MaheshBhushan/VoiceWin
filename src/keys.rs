@@ -97,6 +97,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn records_a_combination_and_a_lone_modifier() {
@@ -115,5 +116,67 @@ mod tests {
     #[test]
     fn ignores_the_release_of_a_key_pressed_before_recording() {
         assert_eq!(Recorder::default().key(163, false), None);
+    }
+
+    #[tear_pbt::test(runs = 2000)]
+    fn a_recorded_hotkey_is_what_was_pressed() {
+        check_recordings(false);
+    }
+
+    // KNOWN BUG: pressing and releasing Ctrl+Shift records only the key released last.
+    #[tear_pbt::test(runs = 2000, failure_dir = "none")]
+    #[should_panic(expected = "Minimal counterexample")]
+    fn known_bug_a_chord_of_modifiers_loses_all_but_one() {
+        check_recordings(true);
+    }
+
+    /// A completed hotkey is a key with the modifiers held at the time, or a
+    /// modifier, which must have been pressed `alone`.
+    #[track_caller]
+    fn check_recordings(alone: bool) {
+        let key = gens::constant_from([162u32, 163, 160, 164, 75]);
+        property(gens::vec(key, 0..=8), |cx, presses| {
+            let mut recorder = Recorder::default();
+            let mut held: Vec<u32> = Vec::new();
+            // The modifiers seen since the last moment without any.
+            let mut chord: Vec<u32> = Vec::new();
+            for vk in presses {
+                let down = !held.contains(&vk);
+                let bits = held.iter().fold(0, |bits, &k| bits | modifier_bit(k));
+                if down {
+                    if held.is_empty() {
+                        chord.clear();
+                    }
+                    held.push(vk);
+                    chord.push(vk);
+                } else {
+                    held.retain(|&k| k != vk);
+                }
+                if let Some(hotkey) = recorder.key(vk, down) {
+                    cx.collect(if down { "combination" } else { "lone modifier" });
+                    if down {
+                        prop_assert_eq!(hotkey, (bits, vk));
+                    } else {
+                        prop_assert_eq!(hotkey, (0, vk));
+                        prop_assert!(!alone || chord == [vk], "{chord:?} was pressed, only {vk} recorded");
+                    }
+                    return;
+                }
+            }
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn hotkey_names_are_unambiguous() {
+        let hotkey = || gens::tuple((gens::u32_range(0..=15), gens::usize_range(0..=KEYS.len() - 1)));
+        property((hotkey(), hotkey()), |_, ((m1, k1), (m2, k2))| {
+            let same = hotkey_name(m1, KEYS[k1].0) == hotkey_name(m2, KEYS[k2].0);
+            prop_assert_eq!(same, (m1, k1) == (m2, k2));
+        })
+        .check();
+        for (i, a) in KEYS.iter().enumerate() {
+            assert!(KEYS[..i].iter().all(|b| a.0 != b.0 && a.1 != b.1 && a.2 != b.2), "{a:?} is listed twice");
+        }
     }
 }

@@ -446,3 +446,26 @@ fn style(ctx: &egui::Context) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use tear_pbt::prelude::*;
+
+    use super::parse_keyterms;
+
+    #[tear_pbt::test(runs = 500)]
+    fn custom_words_are_clean_and_survive_reopening_the_window() {
+        let piece = gens::constant_from(["a", "B", " ", ",", "\n", "\r\n", "\t", "ü"]);
+        property(gens::vec(piece, 0..=12).map(|pieces| pieces.concat()), |_, text| {
+            let terms = parse_keyterms(&text);
+            for (i, term) in terms.iter().enumerate() {
+                prop_assert!(!term.is_empty() && term.trim() == term && !term.contains([',', '\n']));
+                prop_assert!(!terms[..i].contains(term));
+            }
+            let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<std::collections::BTreeSet<_>>();
+            prop_assert_eq!(letters(&text), letters(&terms.concat()));
+            prop_assert_eq!(parse_keyterms(&terms.join("\n")), terms);
+        })
+        .check();
+    }
+}

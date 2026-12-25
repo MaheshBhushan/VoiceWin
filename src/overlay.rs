@@ -499,6 +499,7 @@ fn blend(under: PremultipliedColorU8, [r, g, b, a]: Rgba) -> PremultipliedColorU
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn long_messages_are_cut_at_a_character_boundary() {
@@ -522,5 +523,29 @@ mod tests {
                 assert!(renderer.pill_width(&view, area) <= frame.width());
             }
         }
+    }
+
+    #[tear_pbt::test(runs = 60)]
+    fn any_text_draws_inside_the_window() {
+        let text =
+            |len| gens::string_of(gens::constant_from(['a', 'W', ' ', '\n', '\t', 'ü', '語', '🙂', 'ع']), 0..=len);
+        let scale = gens::constant_from([1.0f32, 1.25, 1.5, 2.0, 3.0]);
+        let mut renderer = Renderer::new();
+        property((text(150), text(400), gens::u32_range(1..=2000), scale, gens::bool()), move |_, case| {
+            let (label, transcript, width, scale, top) = case;
+            let view = View { label: shorten(&label), transcript, ..View::default() };
+            let area = WorkArea { x: 0, y: 0, width, height: 1080, scale };
+            let frame = renderer.frame(&view, area, top);
+            let bottom = renderer.pill_y(&view, area, top, frame.height())
+                + scaled(PILL_HEIGHT, scale)
+                + match renderer.panel_height(&view, area) {
+                    0 => 0,
+                    panel => panel + scaled(PANEL_GAP, scale),
+                };
+            prop_assert!(bottom <= frame.height() + 1, "{bottom} > {}", frame.height());
+            prop_assert!(renderer.pill_width(&view, area) <= frame.width());
+        })
+        .slow_case_ms(None)
+        .check();
     }
 }

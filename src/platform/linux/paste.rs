@@ -230,6 +230,7 @@ impl Drop for Keyboard {
 mod tests {
     use super::super::fake_tools::FakeTools;
     use super::*;
+    use tear_pbt::prelude::*;
 
     fn paster(shortcut: &str) -> Paster {
         Paster::new(shortcut, Arc::new(|_| ()))
@@ -293,5 +294,27 @@ mod tests {
         paster.paste("manual fallback".into());
         assert!(paster.flush().await.unwrap().contains("Text is on the clipboard"));
         assert_eq!(tools.read("clipboard"), "manual fallback");
+    }
+
+    #[tear_pbt::test(runs = 8)]
+    fn every_text_is_pasted_unchanged_and_in_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        property(
+            gens::vec(gens::string_of(gens::constant_from([' ', '\n', 'a', '\'', '%', 'ü', '🙂']), 0..=8), 1..=3),
+            move |_, texts| {
+                runtime.block_on(async {
+                    let tools = FakeTools::new("any-text");
+                    tools.clipboard();
+                    let paster = paster("ctrl-v");
+                    for text in &texts {
+                        paster.paste(text.clone());
+                    }
+                    prop_assert_eq!(paster.flush().await, None);
+                    let expected: String = texts.into_iter().filter(|text| !text.trim().is_empty()).collect();
+                    prop_assert_eq!(tools.read("output"), expected);
+                });
+            },
+        )
+        .check();
     }
 }
